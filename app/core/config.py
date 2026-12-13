@@ -1,11 +1,26 @@
 """Validated application settings loaded from environment variables."""
 
+import os
+from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import (
+    Field,
+    SecretStr,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.core.config_file import (
+    CONFIG_FILENAME,
+    ConfigurationError,
+    read_configuration,
+)
 
 Environment = Literal["development", "test", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
@@ -110,5 +125,57 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
-    """Return process-wide settings loaded from the environment."""
-    return Settings()
+    """Return process-wide settings resolved from YAML, environment, and defaults."""
+    return load_settings()
+
+
+def load_settings(
+    config_path: Path | None = None,
+    *,
+    cli_overrides: Mapping[str, object] | None = None,
+) -> Settings:
+    """Resolve settings with CLI > environment > YAML > application defaults."""
+    env_config_path = os.environ.get("TEXORYN_CONFIG")
+    if env_config_path == "":
+        raise ConfigurationError("TEXORYN_CONFIG cannot be empty")
+    explicit_config = config_path is not None or env_config_path is not None
+    selected_path = config_path or (
+        Path(env_config_path).expanduser() if env_config_path else Path.cwd() / CONFIG_FILENAME
+    )
+    file_config = read_configuration(selected_path, missing_ok=not explicit_config)
+
+    try:
+        values = file_config.to_settings_values() if file_config is not None else {}
+        environment_names = {name.casefold(): name for name in os.environ}
+        for field_name in Settings.model_fields:
+            if cli_overrides and field_name in cli_overrides:
+                continue
+            environment_name = environment_names.get(f"TEXORYN_{field_name}".casefold())
+            if environment_name is not None:
+                try:
+                    values[field_name] = TypeAdapter(
+                        Settings.model_fields[field_name].rebuild_annotation()
+                    ).validate_python(os.environ[environment_name])
+                except ValidationError as exc:
+                    errors = exc.errors(include_input=False, include_context=False)
+                    detail = errors[0]["msg"] if errors else "invalid value"
+                    raise ConfigurationError(
+                        f"invalid environment setting TEXORYN_{field_name.upper()}: {detail}"
+                    ) from None
+
+        if cli_overrides:
+            if "llm_api_key" in cli_overrides:
+                raise ConfigurationError("LLM credentials must be provided through the environment")
+            unknown = set(cli_overrides) - Settings.model_fields.keys()
+            if unknown:
+                raise ConfigurationError(
+                    "unknown CLI setting override(s): " + ", ".join(sorted(unknown))
+                )
+            values.update(cli_overrides)
+        return Settings(_env_file=None, **values)
+    except ValidationError as exc:
+        messages = []
+        for error in exc.errors(include_input=False, include_context=False):
+            field = ".".join(str(part) for part in error["loc"]) or "configuration"
+            messages.append(f"{field}: {error['msg']}")
+        raise ConfigurationError("invalid application settings: " + "; ".join(messages)) from None

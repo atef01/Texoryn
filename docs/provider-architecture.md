@@ -2,11 +2,10 @@
 
 ## Status and goals
 
-This document records the A9.1 design and A9.2 implementation. It preserves
-A1–A8 defaults and contracts while describing a future `texoryn init` flow for
-choosing infrastructure. Only providers marked **implemented** are currently
-available. A choice is not supported merely because it appears in the future
-configuration schema.
+This document records the A9.1 design, A9.2 dependency-injection work, and
+A9.3 configuration implementation. It preserves A1–A8 defaults and contracts.
+Only providers marked **implemented** are currently available; the versioned
+configuration and `texoryn init` expose only those existing adapters.
 
 Design principles:
 
@@ -59,7 +58,7 @@ was already present.
 ## Proposed component diagram
 
 ```text
-                    texoryn init / validated configuration
+                    texoryn.yaml / texoryn init
                                    |
                                    v
                     Application composition root
@@ -201,75 +200,35 @@ The first adapter refactors should wrap existing implementations with minimal
 behavior changes. Do not fork or reimplement the Rust parser. Keep it as the
 default parser when optional parser adapters are later introduced.
 
-## Future `texoryn init` configuration
+## A9.3 versioned configuration and `texoryn init`
 
-The following TOML-style example illustrates a future non-secret configuration
-file. It is not accepted by current A1–A8 code, and `texoryn init` does not yet
-exist. An implementation must validate provider availability and compatibility
-before writing the file; it must fail clearly for an unimplemented selection
-instead of generating a configuration that appears runnable.
+Status: implemented for the currently supported adapters. The canonical
+reference, including every field, default, environment mapping and CLI
+invocation, is [`configuration.md`](configuration.md).
 
-```toml
-schema_version = 1
+The application accepts schema version 1 YAML only. Its provider identifiers
+are fixed to `sqlite`, `local`, `rust`, `sqlite_fts`, `database`, and optional
+`openai`; an absent/null LLM provider disables generation. API-only frontend
+and direct Python orchestration are fixed behavior, not configurable providers.
+Unknown versions, providers, fields, duplicate keys and invalid values fail
+before the API or worker constructs resources.
 
-[api]
-frontend = "api_only" # future values: texoryn_web, chainlit
-
-[database]
-provider = "sqlite"
-path = "/var/lib/texoryn/texoryn.sqlite3"
-
-[parser]
-provider = "rust"
-executable = "/opt/texoryn/bin/texoryn"
-pdfium_dir = "/opt/texoryn/pdfium"
-ocr = false
-
-[storage]
-provider = "local"
-root = "/var/lib/texoryn/documents"
-
-[search]
-provider = "fts5"
-
-[jobs]
-store = "database"
-dispatcher = "poll"
-
-[vectors]
-provider = "none"
-
-[embeddings]
-provider = "none"
-
-[llm]
-provider = "none" # explicitly choose "openai" to enable generation
-model = "gpt-4o-mini"
-api_key_env = "TEXORYN_LLM_API_KEY"
-
-[orchestration]
-provider = "direct_python"
+```yaml
+version: 1
+database: {provider: sqlite, path: null}
+storage: {provider: local, directory: null}
+parser: {provider: rust, executable: null, pdfium_dir: null}
+search: {provider: sqlite_fts}
+jobs: {provider: database}
+llm: {provider: null, model: gpt-4o-mini}
 ```
 
-Configuration responsibilities:
-
-- `texoryn init` may present supported options and collect non-secret settings;
-  it writes only a validated, versioned configuration file and safe
-  environment-variable names. It does not create secrets, start containers,
-  migrate data, or download models by default.
-- Application startup loads and validates the config and constructs only the
-  selected implemented adapters. Unsupported provider values fail closed.
-- The composition root owns dependency wiring and resource lifetimes. Routes
-  depend on services, not on provider-specific settings or clients.
-- Workers load the same provider selections and database/storage locations as
-  the API. Settings that affect parser output, search semantics, or embedding
-  identity are explicit and versioned.
-- Secrets remain in environment variables or an external secret manager.
-  Generated files and examples contain variable references/placeholders only;
-  `.env` and secret files remain ignored and are never emitted with real values.
-- No automatic fallback or implicit provider selection: configuration errors
-  should identify the missing/unsupported selection without silently switching
-  database, parser, search, or LLM.
+CLI setting overrides take precedence over `TEXORYN_*` environment values,
+which override YAML, which overrides existing application defaults. Secrets,
+including the OpenAI API key, are environment-only and are not representable
+in the schema. `texoryn init` offers interactive and deterministic
+non-interactive modes, atomically creates new files without overwriting, and
+does not migrate data or change provider runtime behavior.
 
 ### Compatibility matrix
 
@@ -296,9 +255,8 @@ This matrix describes architectural compatibility, not current support.
 
 1. Parse and validate configuration once at process startup; avoid route-level
    environment reads and global client construction.
-2. Build an explicit provider registry/factory keyed by configured provider
-   identifiers. Initially register only SQLite, FTS5, local storage, Rust,
-   database queue, direct Python, API-only, and optional OpenAI.
+2. Resolve the supported fixed provider identifiers to the existing adapters.
+   There is no dynamic registry or plugin discovery.
 3. Construct the API graph in `create_app`/lifespan. Construct the worker graph
    in its process entry point. Share factory logic and configuration, not
    process-owned engine or async-client instances.
@@ -417,11 +375,12 @@ Status: implemented; details and deviations are recorded below.
 
 ### A9.3 — Versioned configuration and `texoryn init`
 
-- Design and implement config schema validation, supported-option discovery,
-  secure secret references, deterministic generation, and upgrade behavior.
-- Expose only providers that pass adapter and integration tests.
-- Preserve current environment-variable compatibility during a documented
-  transition; never emit actual credentials.
+Status: implemented. Added strict v1 YAML validation, current-adapter-only
+provider fields, environment-over-YAML precedence, environment-only secrets,
+interactive and deterministic non-interactive initialization, atomic
+no-overwrite file creation, and shared API/worker configuration loading.
+Unknown versions are rejected; configuration migrations are not implemented.
+See `docs/configuration.md`.
 
 ### A9.4 — Health and capability discovery
 

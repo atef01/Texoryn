@@ -7,7 +7,7 @@ from typing import Any
 from alembic import context
 from sqlalchemy import URL, engine_from_config, event, pool
 
-from app.core.config import Settings
+from app.core.config import load_settings
 from app.storage.models import Base
 
 config = context.config
@@ -35,9 +35,7 @@ def include_object(
 
 def _database_url() -> str:
     configured_path = config.attributes.get("database_path")
-    database_path = (
-        Path(configured_path) if configured_path else Settings(_env_file=None).database_path
-    )
+    database_path = Path(configured_path) if configured_path else load_settings().database_path
     if database_path is None:
         raise RuntimeError("database path is not configured")
     database_path = database_path.expanduser()

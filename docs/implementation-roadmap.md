@@ -8,6 +8,8 @@ Task A9.1 completed a documentation-only provider architecture audit and design 
 
 Task A9.2 has since introduced typed contracts and dependency injection around
 those existing implementations only. No alternative provider has been added.
+Task A9.3 has added versioned YAML configuration and the `texoryn init` CLI;
+it exposes only those existing adapters.
 
 ## Task A9.1: provider architecture audit and design
 
@@ -20,7 +22,8 @@ Deliverables:
   concepts, compatibility constraints, migration approach, and Docker process
   boundaries.
 - Added a future versioned configuration example for `texoryn init`; current
-  A1–A8 still use `TEXORYN_*` settings and do not implement `texoryn init`.
+  A1–A8 at the audit baseline used `TEXORYN_*` settings and did not implement
+  `texoryn init`. This is a historical audit finding; A9.3 now implements it.
 - Recorded risks, unresolved choices, and incremental implementation phases.
 
 The detailed design is in `docs/provider-architecture.md`. At the A9.1
@@ -56,6 +59,35 @@ conversion was added. The database lifecycle protocol stays deliberately
 narrow, while use-case-specific transactions remain in the document repository
 and separate job provider. See `docs/provider-architecture.md` for exact
 interfaces and implementation details.
+
+## Task A9.3: versioned configuration and `texoryn init`
+
+Status: implemented. No new infrastructure provider, API endpoint, database
+migration, or processing behavior was introduced.
+
+Completed:
+
+- Added strict schema version 1 YAML at `texoryn.yaml`, with supported
+  provider identifiers limited to SQLite, local storage, Rust parsing, FTS5,
+  database jobs, and optional OpenAI.
+- Kept secrets environment-only and preserved `TEXORYN_*` compatibility.
+  Resolution is CLI override, environment, YAML, then existing defaults.
+- Added one shared loader used by API and worker settings before composition
+  creates runtime resources. Explicit `--config`/`TEXORYN_CONFIG` selection,
+  unknown versions/providers/fields, invalid values and duplicate YAML keys
+  fail with redacted errors.
+- Added interactive and deterministic non-interactive initialization with
+  private atomic no-overwrite file creation. The wizard does not create
+  secrets, run migrations, or modify application data.
+- Added config, CLI, secret-redaction, precedence, API/worker adapter
+  selection, and initialization safety tests.
+- Documented the complete schema and startup process in
+  `docs/configuration.md`.
+
+The API-only frontend and direct Python RAG orchestration remain fixed
+application behavior rather than misleading provider selections. Config
+migrations are not implemented; unknown versions fail explicitly. See
+`docs/provider-architecture.md` and `docs/configuration.md`.
 
 ## Phase 0: repository setup
 
@@ -244,12 +276,11 @@ Objectives:
 
 ## Next implementation approval point
 
-Task A9.2 is implemented and preserves existing defaults and API/data behavior.
-The next recommended approval is A9.3, versioned configuration and
-`texoryn init`, which must expose only adapters that are actually implemented
-and tested. PostgreSQL, alternate search/storage, brokers, embeddings/vector
-search, OCR recovery, Docker deployment, health probes, and frontends remain
-separately scoped tasks. Keep the Rust parser as Texoryn's default PDF
-extraction provider. OCR recovery must verify PNG rendering on the approved
-runtime and resolve French data availability; `auto` requires Arabic, French,
-and English models. It must not be enabled by the existing text-layer worker.
+Tasks A9.1–A9.3 are complete. The next recommended separately approved task is
+A9.4, health and capability discovery, preserving independent text-layer and
+OCR status. PostgreSQL, alternate search/storage, brokers, embeddings/vector
+search, OCR recovery, Docker deployment, and frontends remain separately
+scoped tasks. Keep the Rust parser as Texoryn's default PDF extraction
+provider. OCR recovery must verify PNG rendering on the approved runtime and
+resolve French data availability; `auto` requires Arabic, French, and English
+models. It must not be enabled by the existing text-layer worker.
