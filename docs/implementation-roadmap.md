@@ -7,7 +7,7 @@ Phase 0 repository setup is complete. Tasks A2 and A3 established the FastAPI fo
 Task A9.1 completed a documentation-only provider architecture audit and
 design in `docs/provider-architecture-audit.md` and
 `docs/provider-architecture.md`. At that milestone it added no source
-adapters. A10 later adds PostgreSQL alongside the preserved SQLite default.
+adapters. A10 added PostgreSQL alongside the preserved SQLite default.
 
 Task A9.2 has since introduced typed contracts and dependency injection around
 those existing implementations only. No alternative provider has been added.
@@ -16,6 +16,11 @@ it exposes only those existing adapters.
 Task A9.4 has added readiness, sanitized dependency health, and versioned
 capability discovery without changing the existing liveness or business API
 contracts.
+
+A11 introduces provider-independent retrieval requests and orchestration for
+the existing SQLite and PostgreSQL lexical adapters. It preserves current API,
+ranking, pagination, evidence, and citation behavior; semantic and hybrid
+retrieval remain future work.
 
 ## Task A9.1: provider architecture audit and design
 
@@ -349,6 +354,29 @@ Objectives:
 - Consider Docling and Marker as optional providers.
 - Add LangGraph only if a concrete workflow requirement exists.
 - Add end-to-end tests, security checks, license review, release packaging, and backup tests.
+
+## Task A11: provider-independent retrieval orchestration
+
+Status: architecture refactor implemented; no semantic or hybrid retrieval.
+
+- Added typed retrieval requests, filters, pagination metadata, ranking
+  metadata, provider capabilities, and distinct application-provider and
+  database-adapter protocols.
+- Added `SearchOrchestrator` as the API and RAG retrieval boundary. It maps
+  typed requests onto the configured adapter without embedding SQL or changing
+  provider-specific query semantics.
+- Kept SQLite FTS5 and PostgreSQL native search implementations independent.
+  Their score directions, prefix support, and lexical configurations are
+  exposed as metadata; no ranking normalization is performed.
+- Routed `/api/v1/search` and cited-answer evidence retrieval through the
+  orchestrator while preserving filters, pagination, context limits,
+  no-evidence behavior, and citation validation.
+- Added focused contract/orchestration tests and provider-independent API
+  coverage, including the real PostgreSQL integration setup.
+- Updated provider architecture and roadmap documentation. Search
+  configuration and public API contracts are unchanged.
+- Embeddings, semantic/vector retrieval, hybrid search, reranking, and query
+  transformation remain unimplemented and are not reported as capabilities.
 
 ## Next implementation approval point
 

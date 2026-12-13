@@ -7,7 +7,14 @@ from fastapi import APIRouter, Depends, Query
 from app.api.dependencies import get_search_provider
 from app.api.errors import APIError
 from app.api.schemas import SearchData, SearchResponse, SearchResultMetadata
-from app.search.contracts import SearchProvider, SearchQueryError, SearchServiceError
+from app.search.contracts import (
+    PaginationRequest,
+    SearchFilters,
+    SearchProvider,
+    SearchQueryError,
+    SearchRequest,
+    SearchServiceError,
+)
 
 router = APIRouter(prefix="/api/v1/search", tags=["search"])
 
@@ -21,11 +28,12 @@ def search_documents(
     document_id: Annotated[str | None, Query(max_length=36)] = None,
 ) -> SearchResponse:
     try:
-        result = search.search(
-            q,
-            page=page,
-            page_size=page_size,
-            document_id=document_id,
+        result = search.retrieve(
+            SearchRequest(
+                query=q,
+                filters=SearchFilters(document_id=document_id),
+                pagination=PaginationRequest(page=page, page_size=page_size),
+            )
         )
     except SearchQueryError as exc:
         raise APIError(422, exc.code, str(exc)) from None

@@ -20,7 +20,7 @@ from app.llm.provider import (
     ProviderUnavailable,
 )
 from app.retrieval.service import AnswerOutputError, AnswerService, QuestionValidationError
-from app.search.service import SearchServiceError
+from app.search.contracts import SearchServiceError
 from app.storage.documents import DocumentNotFoundError
 
 router = APIRouter(prefix="/api/v1/answers", tags=["answers"])

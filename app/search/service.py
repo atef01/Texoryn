@@ -11,8 +11,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.search.contracts import (
+    RankingMetadata,
+    SearchAdapter,
+    SearchCapabilities,
     SearchPage,
-    SearchProvider,
     SearchQueryError,
     SearchResult,
     SearchServiceError,
@@ -77,11 +79,22 @@ class _Token:
     expression: str
 
 
-class SearchService(SearchProvider):
+class SearchService(SearchAdapter):
     """Search completed page records using FTS5 BM25 and bounded pagination."""
 
     def __init__(self, sessions: sessionmaker[Session]) -> None:
         self._sessions = sessions
+
+    @property
+    def capabilities(self) -> SearchCapabilities:
+        return SearchCapabilities(
+            provider="sqlite_fts",
+            ranking_method="bm25",
+            ranking_higher_is_better=False,
+            supports_prefix_queries=True,
+            query_operators=("AND", "OR"),
+            language_configuration="FTS5 unicode61 tokenizer",
+        )
 
     def check_available(self) -> bool:
         """Validate FTS5 with a read-only query that cannot return document text."""
@@ -154,6 +167,7 @@ class SearchService(SearchProvider):
                         language=row["language"],
                         extractor=row["extractor"],
                         document_created_at=_as_utc_datetime(row["document_created_at"]),
+                        ranking=RankingMetadata(method="bm25", higher_is_better=False),
                     )
                     for row in rows
                 )

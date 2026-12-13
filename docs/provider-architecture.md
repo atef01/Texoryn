@@ -25,38 +25,41 @@ Design principles:
   them.
 - Do not couple provider choices to container choices.
 
-## A1–A8 component diagram (SQLite baseline)
+## Current component diagram (SQLite baseline; A11 search path)
 
 ```text
-                         +-----------------------------+
-                         | FastAPI API (A1-A8)         |
-                         | documents / search / answers|
-                         +--------------+--------------+
-                                        |
-                                app/main.py composition
-                                        |
-       +----------------+---------------+-------------------+
-       |                |               |                   |
-       v                v               v                   v
- DocumentWorkflow  ProcessingQueue  SearchService      AnswerService
-       |                |               |                   |
-       |                +-------+-------+                   |
-       |                        |                           v
-       v                        v                    LLMProvider protocol
- LocalFileStorage        SQLite + SQLAlchemy               |
-       |                 Alembic + FTS5                    v
-       |                        ^                  OpenAIChatProvider
-       v                        |
- DocumentWorker -> RustParserAdapter (external Rust executable)
-                     --ocr never
+                  +------------------------------+
+                  | FastAPI API: search/answers  |
+                  +-----------+------------------+
+                              |
+               +--------------+---------------+
+               |                              |
+               v                              v
+         Search route                  AnswerService
+               |                              |
+               +------> SearchOrchestrator <--+
+                              |
+                        SearchAdapter
+                         /         \
+              SQLite FTS5        PostgreSQL FTS
+                         \         /
+                       configured DB
+
+         DocumentWorkflow       ProcessingQueue
+                |                    |
+        LocalFileStorage       SQLAlchemy DB
+                                     ^
+                                     |
+        DocumentWorker -> RustParserAdapter
+                          (external Rust executable)
 ```
 
 The worker is a separate process and independently constructs the configured
 database engine/session factory, local file storage, queue, and Rust parser
-adapter through `app/composition.py`. The API constructs the search/document services
-and optional LLM provider in its FastAPI lifespan. A9.2 adds application
-protocols for persistence, storage, parsing, search, and jobs; the LLM protocol
-was already present.
+adapter through `app/composition.py`. The API constructs the retrieval and
+document services and optional LLM provider in its FastAPI lifespan. A9.2 adds
+application protocols for persistence, storage, parsing, search, and jobs; the
+LLM protocol was already present.
 
 ## Proposed component diagram
 
@@ -94,10 +97,11 @@ orchestration library.
 
 ## Interface responsibilities
 
-These are application-owned contracts. A9.2 implements the current
+These are application-owned contracts. A9.2 implemented the initial
 `DocumentRepository`, `DatabaseProvider`, `DocumentStorage`, `ParserProvider`,
-`SearchProvider`, and `ProcessingJobProvider` protocols, alongside the existing
-`LLMProvider`. Future embedding/vector contracts remain design targets. Public
+`SearchProvider`, and `ProcessingJobProvider` protocols alongside the existing
+`LLMProvider`. A11 refines the search boundary into `SearchProvider` and
+`SearchAdapter`. Future embedding/vector contracts remain design targets. Public
 methods use typed application values and stable errors rather than vendor SDK
 objects, subprocess output, or HTTP response types.
 
@@ -106,13 +110,13 @@ objects, subprocess output, or HTTP response types.
 | `DatabaseProvider` / database factory | Check connectivity and required worker schema; own process-level database cleanup. `DocumentRepository` exposes transactional document/page operations. Alembic remains explicit and separate. | The shared factory selects `SQLiteDatabase` (default) or `PostgreSQLDatabase`. Both use existing SQLAlchemy models, service interfaces, engine/session lifecycle, and explicit Alembic migrations. |
 | `DocumentStorage` | Store an upload under an opaque key; resolve a worker-readable file; prepare/finalize/restore deletion or provide equivalent explicit compensation. | `LocalFileStorage` implements private local files and tombstone operations. Object storage must stage data to a private path for the existing parser and must not expose bucket/key internals through the API. |
 | `ParserProvider` | Accept a PDF path; return normalized page records and parser metadata; use safe parser error categories. | `RustParserAdapter` implements the protocol as the default adapter, unchanged in CLI/protocol behavior. Alternate parsers must normalize into the same `ParserResult` and pass equivalent tests. |
-| `SearchProvider` | Query completed-document pages with bounded filtering and pagination; return page references, safe snippet/text evidence, ranking and metadata under a stable contract. | `SearchService` uses SQLite FTS5; `PostgreSQLSearchService` uses `tsvector`, `websearch_to_tsquery`, GIN, `ts_rank_cd`, and `ts_headline`. Query behavior and ranking are not identical. |
+| `SearchProvider` / `SearchAdapter` | The provider-independent retrieval service accepts typed `SearchRequest` values and returns typed page results, pagination, ranking, and capability metadata. The adapter protocol owns query execution and availability. | `SearchOrchestrator` translates requests; `SearchService` uses SQLite FTS5 and `PostgreSQLSearchService` uses `tsvector`, `websearch_to_tsquery`, GIN, `ts_rank_cd`, and `ts_headline`. Query behavior and ranking are not identical. |
 | `EmbeddingProvider` | Embed bounded text batches and expose stable provider/model identity, dimensions, and normalization behavior. | None exists. Persist model identity and dimension with vectors; do not silently mix model spaces. |
 | `VectorStore` | Upsert/delete/query vectors keyed to chunks, with source document/page metadata and bounded retrieval. | None exists. Qdrant, pgvector, and Chroma are future candidates, not current adapters. |
 | `LLMProvider` | Generate a bounded structured completion from explicit system/user inputs and output limits; return provider/model identifiers and safe typed errors. | Current `app/llm/provider.py:LLMProvider` and `OpenAIChatProvider` form the existing seam. Preserve explicit opt-in and current API behavior. |
 | `ProcessingJobProvider` | Enqueue, query, claim with a lease, complete, fail, interrupt, retry, and recover stale jobs while preserving DB-authoritative state. | `ProcessingQueue` implements the protocol using the existing database transactions. The worker's polling loop remains orchestration; this is not a broker. |
 | Frontend client | Consume the versioned HTTP API; own its UI/session state separately. | API only today. A web frontend or Chainlit integration is a client/deployment choice, not a backend data provider. |
-| Orchestration strategy | Run the application-owned retrieval/context/generation pipeline and preserve domain policies. Frameworks may wrap or compose that pipeline, not replace provider contracts or database state. | Direct Python `AnswerService` is current. LangChain and LangGraph are optional future integrations and not configured providers today. |
+| Orchestration strategy | Run the application-owned retrieval/context/generation pipeline and preserve domain policies. Frameworks may wrap or compose that pipeline, not replace provider contracts or database state. | `SearchOrchestrator` and `AnswerService` are direct Python services. LangChain and LangGraph are optional future integrations and not configured providers today. |
 
 ### Contract sketches
 
@@ -134,7 +138,11 @@ class DocumentStore(Protocol):
 
 
 class SearchProvider(Protocol):
-    def search(self, query: SearchQuery) -> SearchPage: ...
+    def retrieve(self, request: SearchRequest) -> SearchPage: ...
+
+
+class SearchAdapter(Protocol):
+    def search(self, query: str, *, page: int, page_size: int, ...) -> SearchPage: ...
 
 
 class EmbeddingProvider(Protocol):
@@ -479,15 +487,15 @@ Frontend work remains a separate API-client milestone.
 | `DocumentRepository`, `DocumentRecord`, `DocumentPageRecord` | `app/persistence/contracts.py` | `DocumentService` in `app/storage/documents.py`; SQLAlchemy transactions, document/page changes, and status invariants remain in this adapter. |
 | `DocumentStorage` | `app/storage/contracts.py` | `LocalFileStorage` in `app/storage/files.py`; includes a non-mutating accessibility probe; existing generated keys, permissions, atomic publication, path checks, tombstone/restore, and cleanup remain intact. |
 | `ParserProvider` | `app/parsers/contracts.py` | `RustParserAdapter` in `app/parsers/rust.py`; includes a local executable/PDFium check without launching the parser; extraction behavior remains unchanged. |
-| `SearchProvider`, `SearchPage`, `SearchResult` | `app/search/contracts.py` | `SearchService` provides SQLite FTS5; `PostgreSQLSearchService` provides PostgreSQL native search. Both preserve the result contract and completed-only filtering; ranking/query differences are documented. |
+| `SearchProvider`, `SearchAdapter`, `SearchRequest`, `SearchPage`, `SearchResult` | `app/search/contracts.py` | `SearchOrchestrator` in `app/search/orchestrator.py` consumes typed requests; `SearchService` provides SQLite FTS5 and `PostgreSQLSearchService` provides PostgreSQL native search. Both preserve completed-only filtering; ranking/query differences are represented in typed capabilities and documented. |
 | `ProcessingJobProvider`, `ClaimedJob`, `JobSnapshot` | `app/ingestion/contracts.py` | `ProcessingQueue` in `app/ingestion/queue.py`; includes a read-only queue-schema probe; transactions, leases, retries, completion, failure, and stale-claim recovery are unchanged. |
 | `LLMProvider` | `app/llm/provider.py` | `OpenAIChatProvider` in `app/llm/openai.py`; explicit selection, timeout, token bounds, structured output, and safe errors remain unchanged. |
 
 `DocumentWorkflow`, `AnswerService`, and `DocumentWorker` now accept protocol
 types. The worker requires its job, storage, and parser dependencies at
 construction and no longer silently builds concrete providers itself.
-Application code uses the existing result/page models; no parallel search,
-parser, or answer data model was introduced.
+Application code uses the existing search result/page models and typed
+retrieval request; no parallel parser or answer data model was introduced.
 
 ### Composition roots and lifecycle
 
@@ -516,9 +524,10 @@ parser, or answer data model was introduced.
 
 ### Service boundaries and deliberate deviations
 
-- API/business services receive repository, storage, parser, search, job, and
-  LLM protocols rather than engine/session factories or provider-specific
-  clients. The composition root passes a SQLAlchemy session factory only to
+- API/business services receive repository, storage, parser, retrieval, job,
+  and LLM protocols rather than engine/session factories or provider-specific
+  clients. `SearchOrchestrator` is the API and RAG boundary; only it depends on
+  the lexical adapter protocol. The composition root passes a SQLAlchemy session factory only to
   persistence adapters; SQLAlchemy queries and database-specific search
   expressions remain within those adapters.
 - `DocumentRecord` and `DocumentPageRecord` are structural protocols. The
@@ -535,6 +544,37 @@ parser, or answer data model was introduced.
   completion semantics.
 - SQLite FTS5 and PostgreSQL native search remain database-specific adapters.
   No provider registry, external broker, or new API was added.
+
+## A11 provider-independent retrieval orchestration
+
+`app/search/contracts.py` now defines immutable search requests, document
+filters, pagination requests and metadata, ranking metadata, capabilities,
+results, and the adapter/provider protocols. `SearchOrchestrator` accepts the
+same typed request regardless of the configured database and delegates to the
+selected lexical adapter. It contains no SQL and does not normalize or
+reinterpret provider query syntax, score ordering, snippets, or errors.
+
+The API search route and cited-answer retrieval both depend on
+`SearchProvider.retrieve(SearchRequest)`. API composition selects the existing
+SQLite FTS5 or PostgreSQL native search adapter from the validated
+database/search configuration, then wraps it once. Health checks probe that
+same composed provider; worker composition remains otherwise unchanged.
+Existing `GET /api/v1/search` and `POST /api/v1/answers` request/response
+contracts, filtering, pagination, evidence limits, and citation behavior are
+preserved.
+
+Ranking metadata identifies each provider's score direction: SQLite FTS5
+`bm25` is lower-is-better; PostgreSQL `ts_rank_cd` is higher-is-better.
+Capabilities accurately record SQLite prefix support versus PostgreSQL's
+explicitly rejected prefix syntax and describe each provider's lexical
+configuration. SQLite's `unicode61` and PostgreSQL's `simple` configuration
+remain distinct; PostgreSQL exact-token Arabic and French behavior is tested,
+not stemming or morphology.
+
+Semantic/vector retrieval, hybrid search, reranking, and query transformation
+remain unimplemented. This milestone adds no speculative adapters or unused
+frameworks; the typed request/provider boundary is the concrete seam for
+separately tested future retrieval strategies.
 
 ### Testing and validation strategy
 

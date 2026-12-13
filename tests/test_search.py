@@ -98,6 +98,22 @@ def test_search_supports_terms_phrases_operators_case_and_prefix(
     assert search.search("missing").total == 0
 
 
+def test_sqlite_search_reports_provider_specific_ranking_and_syntax(
+    database: tuple[Engine, sessionmaker[Session], DocumentService, SearchService],
+) -> None:
+    _engine, _sessions, documents, search = database
+
+    assert search.capabilities.provider == "sqlite_fts"
+    assert search.capabilities.ranking_method == "bm25"
+    assert not search.capabilities.ranking_higher_is_better
+    assert search.capabilities.supports_prefix_queries
+    _complete_document(documents, "ranking metadata fixture")
+    ranking = search.search("ranking").results[0].ranking
+    assert ranking is not None
+    assert ranking.method == "bm25"
+    assert not ranking.higher_is_better
+
+
 def test_search_pagination_is_bounded_and_stable(
     database: tuple[Engine, sessionmaker[Session], DocumentService, SearchService],
 ) -> None:

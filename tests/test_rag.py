@@ -30,6 +30,7 @@ from app.parsers.models import ExtractedPage
 from app.retrieval.context import ContextBuilder
 from app.retrieval.models import RetrievedEvidence
 from app.retrieval.service import AnswerOutputError, AnswerService
+from app.search.orchestrator import SearchOrchestrator
 from app.search.service import SearchService
 from app.storage.documents import DocumentNotFoundError, DocumentService, DocumentStatus
 
@@ -118,7 +119,7 @@ def _answer_service(
     max_page_chars: int = 6000,
 ) -> AnswerService:
     return AnswerService(
-        search,
+        SearchOrchestrator(search),
         documents,
         provider,
         max_retrieval_pages=max_pages,

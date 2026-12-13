@@ -40,7 +40,14 @@ from app.persistence.contracts import (
     DocumentStatus,
 )
 from app.retrieval.service import AnswerService
-from app.search.contracts import SearchPage, SearchProvider, SearchResult
+from app.search.contracts import (
+    SearchAdapter,
+    SearchPage,
+    SearchProvider,
+    SearchRequest,
+    SearchResult,
+)
+from app.search.orchestrator import SearchOrchestrator
 from app.search.service import SearchService
 from app.services.documents import DocumentWorkflow
 from app.storage.contracts import DocumentStorage, StoredFile
@@ -91,7 +98,8 @@ def test_current_adapters_satisfy_provider_contracts(tmp_path: Path) -> None:
         assert isinstance(DocumentService(database.sessions), DocumentRepository)
         assert isinstance(LocalFileStorage(settings.document_storage_dir), DocumentStorage)
         assert isinstance(RustParserAdapter(settings), ParserProvider)
-        assert isinstance(SearchService(database.sessions), SearchProvider)
+        assert isinstance(SearchService(database.sessions), SearchAdapter)
+        assert isinstance(SearchOrchestrator(SearchService(database.sessions)), SearchProvider)
         assert isinstance(ProcessingQueue(database.sessions), ProcessingJobProvider)
         assert isinstance(OpenAIChatProvider(client, api_key="test-key", model="test"), LLMProvider)
     finally:
@@ -168,7 +176,7 @@ class _FakeSearch:
     def __init__(self) -> None:
         self.called = False
 
-    def search(self, query: str, **kwargs: object) -> SearchPage:
+    def retrieve(self, request: SearchRequest) -> SearchPage:
         self.called = True
         match = SearchResult(
             document_id="d" * 32,
@@ -181,7 +189,7 @@ class _FakeSearch:
             extractor="text_layer",
             document_created_at=datetime.now(UTC),
         )
-        return SearchPage(query, 1, 1, 5, (match,))
+        return SearchPage(request.query, 1, 1, 5, (match,))
 
 
 class _FakeLLM:

@@ -11,6 +11,7 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import create_engine, inspect, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
@@ -171,6 +172,10 @@ def test_postgresql_migrations_schema_and_document_integrity(postgres_runtime) -
 
 def test_postgresql_search_language_filtering_ranking_and_index_updates(postgres_runtime) -> None:
     _settings, database, documents, search, _queue, _config = postgres_runtime
+    assert search.capabilities.provider == "postgresql_fts"
+    assert search.capabilities.ranking_method == "ts_rank_cd"
+    assert search.capabilities.ranking_higher_is_better
+    assert not search.capabilities.supports_prefix_queries
     first_id = _create_document(
         documents,
         ("quick brown fox shares ranking words", "en"),
@@ -205,6 +210,9 @@ def test_postgresql_search_language_filtering_ranking_and_index_updates(postgres
     first_page = search.search("shares", page=1, page_size=1)
     second_page = search.search("shares", page=2, page_size=1)
     assert first_page.total == 2
+    assert first_page.results[0].ranking is not None
+    assert first_page.results[0].ranking.method == "ts_rank_cd"
+    assert first_page.results[0].ranking.higher_is_better
     assert first_page.results[0].document_id != second_page.results[0].document_id
     assert (first_page.results[0].document_id, second_page.results[0].document_id) == tuple(
         sorted((first_id, second_id))
@@ -356,7 +364,8 @@ def test_postgresql_api_and_worker_composition_share_selected_providers(
     postgres_runtime,
     tmp_path: Path,
 ) -> None:
-    settings, _database, _documents, _search, _queue, _config = postgres_runtime
+    settings, _database, documents, _search, _queue, _config = postgres_runtime
+    _create_document(documents, ("orchestrated PostgreSQL phrase", "en"))
     parser = tmp_path / "parser"
     parser.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     parser.chmod(0o755)
@@ -379,9 +388,29 @@ def test_postgresql_api_and_worker_composition_share_selected_providers(
 
     api_database, api_search, capabilities = asyncio.run(create_and_close_api())
     assert isinstance(api_database, PostgreSQLDatabase)
-    assert isinstance(api_search, PostgreSQLSearchService)
+    assert api_search.capabilities.provider == "postgresql_fts"
     assert capabilities["providers"]["database"]["provider"] == "postgresql"
     assert capabilities["providers"]["search"]["provider"] == "postgresql_fts"
+
+    from app.main import create_app
+
+    application = create_app(settings)
+
+    async def search_through_api():
+        async with application.router.lifespan_context(application):
+            async with AsyncClient(
+                transport=ASGITransport(app=application),
+                base_url="http://test",
+            ) as client:
+                return await client.get(
+                    "/api/v1/search",
+                    params={"q": '"orchestrated PostgreSQL"', "page_size": 1},
+                )
+
+    response = asyncio.run(search_through_api())
+    assert response.status_code == 200
+    assert response.json()["data"]["total"] == 1
+    assert response.json()["data"]["results"][0]["original_filename"] == "sample.pdf"
 
     worker = create_worker_runtime(settings)
     try:

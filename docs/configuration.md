@@ -183,12 +183,12 @@ Interactive setup:
 texoryn init
 ```
 
-The wizard currently presents SQLite, prompts for environment, data directory
-and optional OpenAI selection, and optionally accepts parser runtime paths.
-PostgreSQL remains hidden from `texoryn init` until its real-service
-integration suite passes. Once enabled, it must write the matching
-`postgresql`/`postgresql_fts` pair. The wizard never prompts for or writes
-connection credentials; set `TEXORYN_DATABASE_URL` separately.
+The wizard presents SQLite (the default) and PostgreSQL, prompts for
+environment, data directory and optional OpenAI selection, and optionally
+accepts parser runtime paths. It writes the matching
+`sqlite`/`sqlite_fts` or `postgresql`/`postgresql_fts` provider pair. The
+wizard never prompts for or writes connection credentials; set
+`TEXORYN_DATABASE_URL` separately.
 
 Non-interactive setup is deterministic and uses development/local defaults:
 

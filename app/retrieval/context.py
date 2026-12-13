@@ -87,6 +87,7 @@ def _as_source(item: RetrievedEvidence, source_id: str) -> RetrievedEvidence:
         page_number=item.page_number,
         page_text=item.page_text,
         relevance_score=item.relevance_score,
+        ranking=item.ranking,
     )
 
 

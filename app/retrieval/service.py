@@ -1,4 +1,4 @@
-"""Lexical RAG orchestration, bounded prompts, and citation validation."""
+"""Lexical retrieval, bounded prompts, and citation validation."""
 
 import json
 import re
@@ -15,7 +15,14 @@ from app.llm.provider import (
 from app.persistence.contracts import DocumentRepository
 from app.retrieval.context import ContextBuilder
 from app.retrieval.models import AnswerCitation, AnswerResult, Question, RetrievedEvidence
-from app.search.contracts import SearchProvider, SearchQueryError, SearchServiceError
+from app.search.contracts import (
+    PaginationRequest,
+    SearchFilters,
+    SearchProvider,
+    SearchQueryError,
+    SearchRequest,
+    SearchServiceError,
+)
 
 _MAX_QUESTION_LENGTH = 2000
 _MAX_RETRIEVAL_TERMS = 24
@@ -127,11 +134,13 @@ class AnswerService:
             return _insufficient_result()
         try:
             search_page = await run_in_threadpool(
-                self._search.search,
-                query,
-                page_size=self._max_retrieval_pages,
-                document_id=validated.document_id,
-                page_text_max_chars=self._max_page_chars + 1,
+                self._search.retrieve,
+                SearchRequest(
+                    query=query,
+                    filters=SearchFilters(document_id=validated.document_id),
+                    pagination=PaginationRequest(page_size=self._max_retrieval_pages),
+                    page_text_max_chars=self._max_page_chars + 1,
+                ),
             )
         except SearchServiceError:
             raise
@@ -146,6 +155,7 @@ class AnswerService:
                 page_number=result.page_number,
                 page_text=result.page_text,
                 relevance_score=result.score,
+                ranking=result.ranking,
             )
             for result in search_page.results
         )

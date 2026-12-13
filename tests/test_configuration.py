@@ -21,7 +21,7 @@ from app.core.config_file import (
 )
 from app.ingestion.queue import ProcessingQueue
 from app.parsers.rust import RustParserAdapter
-from app.search.service import SearchService
+from app.search.orchestrator import SearchOrchestrator
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -319,7 +319,8 @@ def test_api_and_worker_load_the_same_yaml_selected_adapters(
 
     api_runtime = asyncio.run(build_api())
     try:
-        assert isinstance(api_runtime.search_service, SearchService)
+        assert isinstance(api_runtime.search_service, SearchOrchestrator)
+        assert api_runtime.search_service.capabilities.provider == "sqlite_fts"
         assert api_runtime.engine.url.database == str(database_path)
     finally:
         asyncio.run(api_runtime.close())

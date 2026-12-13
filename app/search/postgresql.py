@@ -9,8 +9,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.search.contracts import (
+    RankingMetadata,
+    SearchAdapter,
+    SearchCapabilities,
     SearchPage,
-    SearchProvider,
     SearchQueryError,
     SearchResult,
     SearchServiceError,
@@ -83,11 +85,22 @@ class _SearchOptions:
     page_text_max_chars: int
 
 
-class PostgreSQLSearchService(SearchProvider):
+class PostgreSQLSearchService(SearchAdapter):
     """Search completed page records using PostgreSQL ``tsvector`` and GIN."""
 
     def __init__(self, sessions: sessionmaker[Session]) -> None:
         self._sessions = sessions
+
+    @property
+    def capabilities(self) -> SearchCapabilities:
+        return SearchCapabilities(
+            provider="postgresql_fts",
+            ranking_method="ts_rank_cd",
+            ranking_higher_is_better=True,
+            supports_prefix_queries=False,
+            query_operators=("AND", "OR"),
+            language_configuration="PostgreSQL simple configuration",
+        )
 
     def check_available(self) -> bool:
         """Check the text-search configuration, vector column, and GIN index read-only."""
@@ -169,6 +182,7 @@ class PostgreSQLSearchService(SearchProvider):
                         language=row["language"],
                         extractor=row["extractor"],
                         document_created_at=_as_utc_datetime(row["document_created_at"]),
+                        ranking=RankingMetadata(method="ts_rank_cd", higher_is_better=True),
                     )
                     for row in rows
                 )

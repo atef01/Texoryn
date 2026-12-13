@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from app.search.contracts import RankingMetadata
+
 
 @dataclass(frozen=True, slots=True)
 class Question:
@@ -17,6 +19,7 @@ class RetrievedEvidence:
     page_number: int
     page_text: str
     relevance_score: float
+    ranking: RankingMetadata | None = None
 
 
 @dataclass(frozen=True, slots=True)

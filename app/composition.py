@@ -17,6 +17,7 @@ from app.parsers.rust import RustParserAdapter
 from app.persistence.contracts import DatabaseProvider
 from app.retrieval.service import AnswerService
 from app.search.contracts import SearchProvider
+from app.search.orchestrator import SearchOrchestrator
 from app.search.postgresql import PostgreSQLSearchService
 from app.search.service import SearchService
 from app.services.documents import DocumentWorkflow
@@ -82,11 +83,12 @@ async def create_api_runtime(
         sessions = database.sessions
         document_repository = DocumentService(sessions)
         processing_queue = ProcessingQueue(sessions)
-        search_service = (
+        search_adapter = (
             SearchService(sessions)
             if settings.search_provider == "sqlite_fts"
             else PostgreSQLSearchService(sessions)
         )
+        search_service = SearchOrchestrator(search_adapter)
         storage = LocalFileStorage(settings.document_storage_dir)
         parser = RustParserAdapter(settings)
         document_workflow = DocumentWorkflow(document_repository, storage)
