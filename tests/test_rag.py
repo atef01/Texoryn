@@ -14,9 +14,9 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.composition import create_worker_runtime
 from app.core.config import Settings
 from app.infrastructure.database import create_database_engine, create_session_factory
-from app.ingestion.worker import DocumentWorker
 from app.llm.openai import OpenAIChatProvider
 from app.llm.provider import (
     ProviderCompletion,
@@ -561,8 +561,11 @@ Path(args[args.index("--out") + 1]).write_text(json.dumps(record) + "\\n", encod
                 document_id = upload.json()["data"]["id"]
                 queued = await client.post(f"/api/v1/documents/{document_id}/process")
                 assert queued.status_code == 202
-                worker = DocumentWorker(app.state.database_sessions, settings)
-                assert await worker.run_once()
+                worker_runtime = create_worker_runtime(settings)
+                try:
+                    assert await worker_runtime.worker.run_once()
+                finally:
+                    worker_runtime.close()
                 detail = await client.get(f"/api/v1/documents/{document_id}")
                 assert detail.json()["data"]["status"] == "completed"
                 answer = await client.post(

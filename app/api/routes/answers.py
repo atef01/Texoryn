@@ -1,7 +1,10 @@
 """Stateless, cited document-answer endpoint."""
 
-from fastapi import APIRouter, Request
+from typing import Annotated
 
+from fastapi import APIRouter, Depends
+
+from app.api.dependencies import get_answer_service
 from app.api.errors import APIError
 from app.api.schemas import (
     AnswerCitationMetadata,
@@ -23,14 +26,13 @@ from app.storage.documents import DocumentNotFoundError
 router = APIRouter(prefix="/api/v1/answers", tags=["answers"])
 
 
-def _service(request: Request) -> AnswerService:
-    return request.app.state.answer_service
-
-
 @router.post("", response_model=AnswerResponse)
-async def answer_question(request: Request, body: AnswerRequest) -> AnswerResponse:
+async def answer_question(
+    body: AnswerRequest,
+    service: Annotated[AnswerService, Depends(get_answer_service)],
+) -> AnswerResponse:
     try:
-        result = await _service(request).answer(
+        result = await service.answer(
             body.question,
             document_id=body.document_id.hex if body.document_id is not None else None,
         )

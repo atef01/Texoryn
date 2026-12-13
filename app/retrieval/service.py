@@ -12,10 +12,10 @@ from app.llm.provider import (
     LLMProvider,
     ProviderNotConfigured,
 )
+from app.persistence.contracts import DocumentRepository
 from app.retrieval.context import ContextBuilder
 from app.retrieval.models import AnswerCitation, AnswerResult, Question, RetrievedEvidence
-from app.search.service import SearchQueryError, SearchService, SearchServiceError
-from app.storage.documents import DocumentService
+from app.search.contracts import SearchProvider, SearchQueryError, SearchServiceError
 
 _MAX_QUESTION_LENGTH = 2000
 _MAX_RETRIEVAL_TERMS = 24
@@ -96,8 +96,8 @@ class AnswerService:
 
     def __init__(
         self,
-        search: SearchService,
-        documents: DocumentService,
+        search: SearchProvider,
+        documents: DocumentRepository,
         provider: LLMProvider | None,
         *,
         max_retrieval_pages: int,

@@ -3,13 +3,24 @@
 import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from enum import StrEnum
 from uuid import UUID, uuid4
 
 from sqlalchemy import delete, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.parsers.models import ExtractedPage, ParserLanguage
+from app.persistence.contracts import (
+    DocumentBusyError,
+    DocumentNotFoundError,
+    DocumentPageRecord,
+    DocumentRecord,
+    DocumentRepository,
+    DocumentServiceError,
+    DocumentStatus,
+    InvalidStatusTransitionError,
+    PersistenceError,
+)
 from app.storage.models import Document, DocumentPage
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -17,30 +28,6 @@ _STORAGE_KEY_RE = re.compile(r"^[0-9a-f]{32}$")
 _ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,99}$")
 _LANGUAGES = frozenset({"ar", "fr", "en", "auto"})
 _EXTRACTORS = frozenset({"text_layer", "ocr"})
-
-
-class DocumentStatus(StrEnum):
-    UPLOADED = "uploaded"
-    QUEUED = "queued"
-    PROCESSING = "processing"
-    COMPLETED = "completed"
-    FAILED = "failed"
-
-
-class DocumentServiceError(ValueError):
-    """Base error for invalid document-service requests."""
-
-
-class DocumentNotFoundError(DocumentServiceError):
-    """Requested document does not exist."""
-
-
-class InvalidStatusTransitionError(DocumentServiceError):
-    """Requested document state change is not allowed."""
-
-
-class DocumentBusyError(DocumentServiceError):
-    """Document cannot be deleted while processing work is active."""
 
 
 _ALLOWED_TRANSITIONS = {
@@ -54,8 +41,8 @@ _ALLOWED_TRANSITIONS = {
 }
 
 
-class DocumentService:
-    """Owns explicit transaction boundaries for document operations."""
+class DocumentService(DocumentRepository):
+    """SQLAlchemy document repository with explicit per-operation transactions."""
 
     def __init__(self, sessions: sessionmaker[Session]) -> None:
         self._sessions = sessions
@@ -95,20 +82,31 @@ class DocumentService:
             language=language,
             status=DocumentStatus.UPLOADED,
         )
-        with self._sessions.begin() as session:
-            session.add(document)
-            session.flush()
+        try:
+            with self._sessions.begin() as session:
+                session.add(document)
+                session.flush()
+        except SQLAlchemyError:
+            raise PersistenceError("document persistence is unavailable") from None
         return document
 
-    def get_document(self, document_id: str) -> Document:
+    def get_document(self, document_id: str) -> DocumentRecord:
         identifier = self._validate_identifier(document_id)
-        with self._sessions() as session:
-            document = session.get(Document, identifier)
-            if document is None:
-                raise DocumentNotFoundError("document was not found")
-            return document
+        try:
+            with self._sessions() as session:
+                document = session.get(Document, identifier)
+                if document is None:
+                    raise DocumentNotFoundError("document was not found")
+                return document
+        except SQLAlchemyError:
+            raise PersistenceError("document persistence is unavailable") from None
 
-    def list_documents(self, *, limit: int = 50, offset: int = 0) -> tuple[Document, ...]:
+    def list_documents(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[DocumentRecord, ...]:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise DocumentServiceError("limit must be between 1 and 100")
         if type(offset) is not int or offset < 0:
@@ -119,8 +117,11 @@ class DocumentService:
             .limit(limit)
             .offset(offset)
         )
-        with self._sessions() as session:
-            return tuple(session.scalars(statement))
+        try:
+            with self._sessions() as session:
+                return tuple(session.scalars(statement))
+        except SQLAlchemyError:
+            raise PersistenceError("document persistence is unavailable") from None
 
     def transition_status(
         self,
@@ -128,7 +129,7 @@ class DocumentService:
         status: DocumentStatus,
         *,
         error_code: str | None = None,
-    ) -> Document:
+    ) -> DocumentRecord:
         identifier = self._validate_identifier(document_id)
         try:
             target_status = DocumentStatus(status)
@@ -140,55 +141,67 @@ class DocumentService:
         elif error_code is not None:
             raise DocumentServiceError("error_code is only valid for failed documents")
 
-        with self._sessions.begin() as session:
-            document = session.get(Document, identifier)
-            if document is None:
-                raise DocumentNotFoundError("document was not found")
-            current_status = DocumentStatus(document.status)
-            if target_status == current_status:
-                return document
-            if target_status not in _ALLOWED_TRANSITIONS[current_status]:
-                raise InvalidStatusTransitionError(
-                    f"cannot transition document from {current_status} to {target_status}"
-                )
-            document.status = target_status.value
-            document.error_code = error_code
-            document.updated_at = datetime.now(UTC)
-            session.flush()
-        return document
+        try:
+            with self._sessions.begin() as session:
+                document = session.get(Document, identifier)
+                if document is None:
+                    raise DocumentNotFoundError("document was not found")
+                current_status = DocumentStatus(document.status)
+                if target_status == current_status:
+                    return document
+                if target_status not in _ALLOWED_TRANSITIONS[current_status]:
+                    raise InvalidStatusTransitionError(
+                        f"cannot transition document from {current_status} to {target_status}"
+                    )
+                document.status = target_status.value
+                document.error_code = error_code
+                document.updated_at = datetime.now(UTC)
+                session.flush()
+            return document
+        except SQLAlchemyError:
+            raise PersistenceError("document persistence is unavailable") from None
 
     def save_extracted_pages(
         self,
         document_id: str,
         pages: Sequence[ExtractedPage],
-    ) -> Document:
+    ) -> DocumentRecord:
         identifier = self._validate_identifier(document_id)
         page_data = self._validate_pages(pages)
-        with self._sessions.begin() as session:
-            return persist_extracted_pages(session, identifier, page_data)
+        try:
+            with self._sessions.begin() as session:
+                return persist_extracted_pages(session, identifier, page_data)
+        except SQLAlchemyError:
+            raise PersistenceError("document persistence is unavailable") from None
 
-    def get_pages(self, document_id: str) -> tuple[DocumentPage, ...]:
+    def get_pages(self, document_id: str) -> tuple[DocumentPageRecord, ...]:
         identifier = self._validate_identifier(document_id)
-        with self._sessions() as session:
-            if session.get(Document, identifier) is None:
-                raise DocumentNotFoundError("document was not found")
-            statement = (
-                select(DocumentPage)
-                .where(DocumentPage.document_id == identifier)
-                .order_by(DocumentPage.page_number)
-            )
-            return tuple(session.scalars(statement))
+        try:
+            with self._sessions() as session:
+                if session.get(Document, identifier) is None:
+                    raise DocumentNotFoundError("document was not found")
+                statement = (
+                    select(DocumentPage)
+                    .where(DocumentPage.document_id == identifier)
+                    .order_by(DocumentPage.page_number)
+                )
+                return tuple(session.scalars(statement))
+        except SQLAlchemyError:
+            raise PersistenceError("document persistence is unavailable") from None
 
     def delete_document(self, document_id: str) -> None:
         identifier = self._validate_identifier(document_id)
-        with self._sessions.begin() as session:
-            document = session.get(Document, identifier)
-            if document is None:
-                raise DocumentNotFoundError("document was not found")
-            if document.status in {DocumentStatus.QUEUED, DocumentStatus.PROCESSING}:
-                raise DocumentBusyError("document processing is active")
-            session.delete(document)
-            session.flush()
+        try:
+            with self._sessions.begin() as session:
+                document = session.get(Document, identifier)
+                if document is None:
+                    raise DocumentNotFoundError("document was not found")
+                if document.status in {DocumentStatus.QUEUED, DocumentStatus.PROCESSING}:
+                    raise DocumentBusyError("document processing is active")
+                session.delete(document)
+                session.flush()
+        except SQLAlchemyError:
+            raise PersistenceError("document persistence is unavailable") from None
 
     @staticmethod
     def _validate_identifier(value: str) -> str:

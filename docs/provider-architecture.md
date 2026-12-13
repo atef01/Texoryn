@@ -1,0 +1,567 @@
+# Texoryn Provider Architecture
+
+## Status and goals
+
+This document records the A9.1 design and A9.2 implementation. It preserves
+A1–A8 defaults and contracts while describing a future `texoryn init` flow for
+choosing infrastructure. Only providers marked **implemented** are currently
+available. A choice is not supported merely because it appears in the future
+configuration schema.
+
+Design principles:
+
+- Keep SQLite as a fully working local option.
+- Preserve the external Rust parser as the default and only current PDF parser.
+- Keep database state authoritative for documents and durable job lifecycle.
+- Keep OpenAI optional; application startup must never require AI credentials.
+- Inject concrete dependencies at the application composition root.
+- Add the smallest stable interfaces needed to support a tested second adapter.
+- Do not use dynamic plugin discovery or automatic provider fallback in the
+  initial architecture.
+- Preserve existing API schemas, endpoints, status transitions, ranking, and
+  error contracts unless a separately approved API version explicitly changes
+  them.
+- Do not couple provider choices to container choices.
+
+## Current component diagram
+
+```text
+                         +-----------------------------+
+                         | FastAPI API (A1-A8)         |
+                         | documents / search / answers|
+                         +--------------+--------------+
+                                        |
+                                app/main.py composition
+                                        |
+       +----------------+---------------+-------------------+
+       |                |               |                   |
+       v                v               v                   v
+ DocumentWorkflow  ProcessingQueue  SearchService      AnswerService
+       |                |               |                   |
+       |                +-------+-------+                   |
+       |                        |                           v
+       v                        v                    LLMProvider protocol
+ LocalFileStorage        SQLite + SQLAlchemy               |
+       |                 Alembic + FTS5                    v
+       |                        ^                  OpenAIChatProvider
+       v                        |
+ DocumentWorker -> RustParserAdapter (external Rust executable)
+                     --ocr never
+```
+
+The worker is a separate process and independently constructs its SQLite
+engine, session factory, local file storage, queue, and Rust parser adapter
+through `app/composition.py`. The API constructs the search/document services
+and optional LLM provider in its FastAPI lifespan. A9.2 adds application
+protocols for persistence, storage, parsing, search, and jobs; the LLM protocol
+was already present.
+
+## Proposed component diagram
+
+```text
+                    texoryn init / validated configuration
+                                   |
+                                   v
+                    Application composition root
+                    (API and worker use same config)
+                                   |
+       +-------------+-------------+--------------+-------------+
+       |             |             |              |             |
+       v             v             v              v             v
+ Relational DB   Document store  PDF parser    Search index  LLM provider
+ SQLite [now]    Local [now]     Rust [now]     FTS5 [now]   OpenAI [now]
+ PostgreSQL      Object store    Compatible     other search Ollama/remote
+ [future]        [future]        parsers [future][future]     [future]
+       |             |             |              |
+       +-------------+-------------+--------------+
+                                   |
+                          RAG / ingestion services
+                    direct Python orchestration [now]
+                      LangChain/LangGraph [future]
+                                   |
+             +---------------------+-------------------+
+             |                     |                   |
+       Database job queue     Optional broker       Frontend client
+       [now, source of truth]  RabbitMQ/Kafka        API only [now]
+                              [future delivery]      Web/Chainlit [future]
+```
+
+Vector storage and embeddings are future optional components, separate from
+page-level FTS retrieval. They must not be implied by selecting an LLM or
+orchestration library.
+
+## Interface responsibilities
+
+These are application-owned contracts. A9.2 implements the current
+`DocumentRepository`, `DatabaseProvider`, `DocumentStorage`, `ParserProvider`,
+`SearchProvider`, and `ProcessingJobProvider` protocols, alongside the existing
+`LLMProvider`. Future embedding/vector contracts remain design targets. Public
+methods use typed application values and stable errors rather than vendor SDK
+objects, subprocess output, or HTTP response types.
+
+| Contract | Minimum responsibility | Current implementation / notes |
+|---|---|---|
+| `DatabaseProvider` / database factory | Check connectivity and required worker schema; own process-level database cleanup. `DocumentRepository` exposes transactional document/page operations. Alembic remains explicit and separate. | `SQLiteDatabase` owns the SQLAlchemy engine/session factory. `DocumentService` implements `DocumentRepository`; its SQLAlchemy error details are translated to `PersistenceError`. No service receives the engine or session factory. |
+| `DocumentStorage` | Store an upload under an opaque key; resolve a worker-readable file; prepare/finalize/restore deletion or provide equivalent explicit compensation. | `LocalFileStorage` implements private local files and tombstone operations. Object storage must stage data to a private path for the existing parser and must not expose bucket/key internals through the API. |
+| `ParserProvider` | Accept a PDF path; return normalized page records and parser metadata; use safe parser error categories. | `RustParserAdapter` implements the protocol as the default adapter, unchanged in CLI/protocol behavior. Alternate parsers must normalize into the same `ParserResult` and pass equivalent tests. |
+| `SearchProvider` | Query completed-document pages with bounded filtering and pagination; return page references, safe snippet/text evidence, ranking and metadata under a stable contract. | `SearchService` implements the protocol with FTS5 SQL and current query/ranking semantics. Future backends may have different ranking and query capabilities. |
+| `EmbeddingProvider` | Embed bounded text batches and expose stable provider/model identity, dimensions, and normalization behavior. | None exists. Persist model identity and dimension with vectors; do not silently mix model spaces. |
+| `VectorStore` | Upsert/delete/query vectors keyed to chunks, with source document/page metadata and bounded retrieval. | None exists. Qdrant, pgvector, and Chroma are future candidates, not current adapters. |
+| `LLMProvider` | Generate a bounded structured completion from explicit system/user inputs and output limits; return provider/model identifiers and safe typed errors. | Current `app/llm/provider.py:LLMProvider` and `OpenAIChatProvider` form the existing seam. Preserve explicit opt-in and current API behavior. |
+| `ProcessingJobProvider` | Enqueue, query, claim with a lease, complete, fail, interrupt, retry, and recover stale jobs while preserving DB-authoritative state. | `ProcessingQueue` implements the protocol using the existing database transactions. The worker's polling loop remains orchestration; this is not a broker. |
+| Frontend client | Consume the versioned HTTP API; own its UI/session state separately. | API only today. A web frontend or Chainlit integration is a client/deployment choice, not a backend data provider. |
+| Orchestration strategy | Run the application-owned retrieval/context/generation pipeline and preserve domain policies. Frameworks may wrap or compose that pipeline, not replace provider contracts or database state. | Direct Python `AnswerService` is current. LangChain and LangGraph are optional future integrations and not configured providers today. |
+
+### Contract sketches
+
+The original A9.1 signatures below describe the intent; see the A9.2 status
+section for the exact implemented method locations and current method names.
+Future vector/embedding contracts remain illustrative.
+
+```python
+class ParserProvider(Protocol):
+    async def parse(self, pdf_path: Path, options: ParseOptions) -> ParsedDocument: ...
+
+
+class DocumentStore(Protocol):
+    def store(self, source: BinaryIO, metadata: UploadMetadata) -> StoredObject: ...
+    def stage_for_processing(self, key: StorageKey, workspace: Path) -> Path: ...
+    def prepare_delete(self, key: StorageKey) -> DeleteToken: ...
+    def finish_delete(self, token: DeleteToken) -> None: ...
+    def restore_delete(self, token: DeleteToken) -> None: ...
+
+
+class SearchProvider(Protocol):
+    def search(self, query: SearchQuery) -> SearchPage: ...
+
+
+class EmbeddingProvider(Protocol):
+    async def embed(self, texts: Sequence[str]) -> EmbeddingBatch: ...
+
+
+class VectorStore(Protocol):
+    async def upsert(self, chunks: Sequence[EmbeddedChunk]) -> None: ...
+    async def query(self, vector: Sequence[float], limit: int) -> Sequence[PageEvidence]: ...
+
+
+class JobStore(Protocol):
+    def enqueue(self, document_id: DocumentId) -> Job: ...
+    def claim(self, worker_id: WorkerId, lease: timedelta) -> Job | None: ...
+    def complete(self, job_id: JobId, pages: Sequence[ParsedPage]) -> None: ...
+    def fail(self, job_id: JobId, error: SafeErrorCode) -> None: ...
+```
+
+The database factory should provide engine/session resources and deterministic
+disposal rather than exposing a vendor-specific connection to domain services.
+The existing `LLMProvider.generate(...)` contract remains the reference for
+bounded asynchronous calls and safe provider errors. A common mandatory
+`health()` method is not needed on every provider: probe only the selected
+runtime capabilities and distinguish a capability declaration from a live
+probe. Frontend and orchestration are configuration strategies, not
+infrastructure APIs that require a universal `Provider` base class.
+
+### Health and capabilities
+
+Separate three concepts:
+
+1. **Capability declaration:** static facts such as parser supports text-layer
+   extraction, search supports phrase queries, or a provider supports
+   structured output. It describes adapter functionality, not live health.
+2. **Health probe:** bounded observation of a configured dependency (for
+   example, database connection, parser executable/PDFium loadability, LLM
+   connectivity when explicitly enabled). Probes must not disclose secrets or
+   document contents.
+3. **Application readiness:** whether required dependencies for the selected
+   mode are available. An optional, unused LLM must not prevent API startup.
+
+Keep `/health` as liveness unless an explicit compatibility-safe change is
+approved. A future readiness/capabilities surface should identify required vs
+optional components and report each status independently. Text-layer and OCR
+health must never be merged: current extraction forces `--ocr never`, while
+OCR remains blocked by PNG encoding and incomplete trained data (`fra` absent;
+`auto` requires `ara`, `fra`, and `eng`). Capability reporting must not call
+OCR healthy until its runtime/data probes pass.
+
+## Initial adapter mapping and support status
+
+| Category | Current default and status | Future candidates, not implemented |
+|---|---|---|
+| Relational database | SQLite / SQLAlchemy / Alembic — **implemented** | PostgreSQL |
+| PDF parser | External Rust parser — **implemented and default** | Compatible external parsers such as PyMuPDF, Docling, Marker |
+| Document storage | Private local filesystem — **implemented** | S3-compatible/object storage |
+| Search | SQLite FTS5 — **implemented** | PostgreSQL full-text or another search service |
+| Vector database | None — **not implemented** | Qdrant, pgvector, Chroma |
+| Embeddings | None — **not implemented** | BGE-M3 and compatible models |
+| LLM | OpenAI Chat Completions — **implemented, opt-in** | Ollama, compatible remote providers |
+| Message broker | Database-backed polling queue — **implemented** | RabbitMQ, Kafka |
+| Frontend | API only — **implemented** | Texoryn Web, Chainlit |
+| AI orchestration | Direct Python — **implemented** | LangChain, LangGraph |
+
+The first adapter refactors should wrap existing implementations with minimal
+behavior changes. Do not fork or reimplement the Rust parser. Keep it as the
+default parser when optional parser adapters are later introduced.
+
+## Future `texoryn init` configuration
+
+The following TOML-style example illustrates a future non-secret configuration
+file. It is not accepted by current A1–A8 code, and `texoryn init` does not yet
+exist. An implementation must validate provider availability and compatibility
+before writing the file; it must fail clearly for an unimplemented selection
+instead of generating a configuration that appears runnable.
+
+```toml
+schema_version = 1
+
+[api]
+frontend = "api_only" # future values: texoryn_web, chainlit
+
+[database]
+provider = "sqlite"
+path = "/var/lib/texoryn/texoryn.sqlite3"
+
+[parser]
+provider = "rust"
+executable = "/opt/texoryn/bin/texoryn"
+pdfium_dir = "/opt/texoryn/pdfium"
+ocr = false
+
+[storage]
+provider = "local"
+root = "/var/lib/texoryn/documents"
+
+[search]
+provider = "fts5"
+
+[jobs]
+store = "database"
+dispatcher = "poll"
+
+[vectors]
+provider = "none"
+
+[embeddings]
+provider = "none"
+
+[llm]
+provider = "none" # explicitly choose "openai" to enable generation
+model = "gpt-4o-mini"
+api_key_env = "TEXORYN_LLM_API_KEY"
+
+[orchestration]
+provider = "direct_python"
+```
+
+Configuration responsibilities:
+
+- `texoryn init` may present supported options and collect non-secret settings;
+  it writes only a validated, versioned configuration file and safe
+  environment-variable names. It does not create secrets, start containers,
+  migrate data, or download models by default.
+- Application startup loads and validates the config and constructs only the
+  selected implemented adapters. Unsupported provider values fail closed.
+- The composition root owns dependency wiring and resource lifetimes. Routes
+  depend on services, not on provider-specific settings or clients.
+- Workers load the same provider selections and database/storage locations as
+  the API. Settings that affect parser output, search semantics, or embedding
+  identity are explicit and versioned.
+- Secrets remain in environment variables or an external secret manager.
+  Generated files and examples contain variable references/placeholders only;
+  `.env` and secret files remain ignored and are never emitted with real values.
+- No automatic fallback or implicit provider selection: configuration errors
+  should identify the missing/unsupported selection without silently switching
+  database, parser, search, or LLM.
+
+### Compatibility matrix
+
+This matrix describes architectural compatibility, not current support.
+
+| Combination | Compatibility / constraints |
+|---|---|
+| SQLite + FTS5 + database-backed worker | Current working local profile. FTS5 must exist in the SQLite build. The queue and API/worker share one database file; use a single host and account for SQLite write contention. |
+| SQLite + external search service | Possible later, but introduces a second index and consistency/rebuild problem. SQL document state remains authoritative; indexing needs retries/reconciliation and must not silently replace current FTS behavior. |
+| PostgreSQL + FTS5 | Incompatible: FTS5 is SQLite-specific. PostgreSQL requires a separate search adapter/index and migrations; do not label it equivalent search. |
+| PostgreSQL + PostgreSQL full-text search | Possible future combination, but query syntax, tokenization, snippets, ranking, migration and API compatibility require deliberate mapping and integration tests. |
+| PostgreSQL + pgvector | pgvector requires PostgreSQL plus the extension and compatible schema/migrations. It does not replace lexical search or the relational source of truth. |
+| SQLite + Qdrant or Chroma | Architecturally possible as a local DB plus separate vector service, but both must be kept consistent with SQL document/page lifecycle and embedding identity. Neither is currently implemented. |
+| Any database + RabbitMQ | Possible as a broker-assisted delivery design. SQL remains the job state source of truth; outbox, duplicate delivery, idempotency, retry, and recovery semantics are prerequisites. |
+| Any database + Kafka | Possible for event streaming, but it is not automatically a task queue or workflow engine. Consumer offsets/replay and outbox semantics need separate design. |
+| Rust parser + local or object storage | Compatible only if the worker materializes the object into a private local path visible to the parser process. Keep parser arguments absolute and cache/output paths isolated. |
+| BGE-M3 + vector store | Requires fixed model/revision, dimensions, preprocessing, chunk identity, and model metadata. Changing these requires a new index/re-embedding plan. No current adapter exists. |
+| OpenAI or remote LLM + any supported local data store | Technically composable, but retrieved document content leaves the deployment boundary. Explicit user/admin selection and privacy disclosure are required; missing credentials must not prevent startup. |
+| Ollama + local model | Requires an available Ollama endpoint, model pull/storage, resource allocation, bounded timeouts, and structured-output compatibility. Not currently implemented. |
+| Direct Python + providers | Current orchestration. Framework selection must not change service contracts, security policies, or persistence semantics. LangChain and LangGraph are alternatives, not additive defaults. |
+| Frontend + API | Web/Chainlit clients consume the API and may run separately. Their choice does not imply a backend provider or authentication/ownership model. |
+
+## Dependency injection and lifecycle
+
+1. Parse and validate configuration once at process startup; avoid route-level
+   environment reads and global client construction.
+2. Build an explicit provider registry/factory keyed by configured provider
+   identifiers. Initially register only SQLite, FTS5, local storage, Rust,
+   database queue, direct Python, API-only, and optional OpenAI.
+3. Construct the API graph in `create_app`/lifespan. Construct the worker graph
+   in its process entry point. Share factory logic and configuration, not
+   process-owned engine or async-client instances.
+4. Inject protocols into application services. Close HTTP clients, database
+   engines, subprocess workspaces, and any future long-lived provider handles
+   in their owning lifecycle.
+5. Unit tests inject fake implementations at protocol boundaries. Integration
+   tests exercise each claimed adapter against its real local/test runtime.
+6. Do not run network health probes during import or unconditional startup.
+   The app must start without LLM credentials; a request requiring an
+   unconfigured provider continues to receive a safe configuration error.
+
+## Data and migration strategy
+
+Provider selection never triggers automatic data migration or destructive
+reset.
+
+### Relational database
+
+- Keep Alembic as the versioned schema authority; migrations must be reviewed,
+  tested from supported starting revisions, and run explicitly.
+- Treat SQLite-to-PostgreSQL as a separately approved export/import project,
+  not a connection-string change. Reconcile IDs, UTC/date behavior, checks,
+  uniqueness, foreign keys/cascades, transaction isolation, FTS structures,
+  and concurrent job claims.
+- Preserve the source database until row counts, document/page/job references,
+  checksums, and lifecycle invariants are verified in the target. Provide a
+  backup and rollback plan before cutover.
+- Do not let API startup apply migrations or silently create a fresh database
+  after a configuration typo.
+
+### Search and vectors
+
+- The FTS5 index is derived from `document_pages` and is rebuilt using its
+  documented maintenance procedure. If another search provider is added,
+  define how index updates are retried and reconciled against committed page
+  records; keep the API's supported semantics explicit.
+- Vector indexes are derived data. Record model/provider/revision, vector
+  dimensions, chunking version, and source page identity. Re-embedding or
+  changing dimensions creates a new index generation; do not mix vectors or
+  delete the old generation until verified cutover.
+- Document deletion must propagate to every derived index. A reconciliation
+  job should detect missing/stale records.
+
+### Storage and jobs
+
+- Storage migration copies opaque objects and verifies size/checksum before
+  metadata is switched; filesystem paths and object keys are not public IDs.
+- For a broker, keep job state and lifecycle transitions in the database.
+  Use an outbox or a documented recovery scan to cover commit/publish gaps.
+  Workers must tolerate duplicate message delivery and check the authoritative
+  claim/lease before processing.
+- Pause/drain workers during migrations that alter job state or payload
+  contracts. Version job payloads if broker messages are introduced.
+
+## Compatibility, versioning, and failure policy
+
+- Version the generated configuration schema independently from the HTTP API
+  and database schema. Provide explicit validation and migration for config
+  files; never reinterpret an unknown field/provider as a different backend.
+- Keep provider identifiers stable and adapter behavior contract-tested. The
+  adapter contract includes failure categories, timeouts, pagination/search
+  semantics, metadata provenance, and resource lifecycle.
+- Persist provenance for parser name/version/options and (when implemented)
+  embedding model/chunking/index generation so that data can be interpreted
+  after upgrades.
+- Provider changes require explicit operator action, a data compatibility
+  assessment, backup, migration/reindex plan, and rollback path.
+- Do not silently downgrade providers or erase indexes when a service is
+  unavailable. Return safe errors and mark readiness separately from liveness.
+- Existing API fields and lifecycle behavior remain stable. Any incompatible
+  behavior needs an explicit API version or migration plan rather than a
+  provider-specific response shape.
+
+## Docker and process boundaries
+
+Provider interfaces are code boundaries; Docker containers are deployment and
+process boundaries. Selecting a provider does not require one container per
+interface.
+
+| Component | Local development | Possible production deployment |
+|---|---|---|
+| FastAPI | One application process. | API container/process. |
+| Worker | Separate process using the same DB/data paths. | Separate worker container using the same application image and compatible mounted storage/runtime. Scale independently only after DB and lease behavior are validated. |
+| SQLite + FTS5 | Embedded in Python; database file on persistent local volume. | Keep single-host unless a separately validated shared-storage design exists; do not put SQLite on an arbitrary network filesystem. |
+| Local storage | Embedded filesystem directory. | Persistent private volume with permissions/backup; API and worker must see the intended same files or worker must stage them. |
+| Rust parser + PDFium | External executable/library runtime invoked by the worker. | Initially package with the worker image or mount an approved runtime; a separate parser container is unnecessary. Bundle targets Linux x86-64 today. Matching library ABI, absolute paths and licensing are required. |
+| OpenAI | HTTP client inside API process, created only when explicitly configured. | No provider container. Outbound network and secret injection are required; document text is transmitted externally. |
+| PostgreSQL / RabbitMQ / Qdrant / Ollama | Not current runtime components. | If implemented/selected, typically separate services/containers with their own persistence, secrets, health checks, and backup procedures. |
+| Frontend | API only today. | Texoryn Web or Chainlit could run as separate clients/processes; no current frontend image exists. |
+| Embedding model | None today. | A local model runtime may be embedded in a worker or run as a separate service based on measured memory/GPU isolation needs. |
+
+Containers do not remove the need for compatible CPU architecture, PDFium
+libraries, Tesseract data, writable private directories, secrets management,
+migrations, or persistent backups. The current OCR path is not production
+ready: PNG encoding fails, bundled French trained data is missing, and `auto`
+OCR requires Arabic, French, and English data. Keep OCR independently disabled
+and unhealthy until recovered and validated.
+
+## Incremental implementation phases
+
+These are separately approvable tasks. A9.1 design and A9.2 injection are
+complete; future provider support is not implemented by this document.
+
+### A9.2 — Injection seams for existing providers
+
+Status: implemented; details and deviations are recorded below.
+
+- Added narrow protocols for database lifecycle, document persistence,
+  storage, parser, search, durable jobs, and LLM generation.
+- Injected existing adapters into API/worker services without changing
+  defaults, migrations, API contracts, parser flags, or data.
+- Preserved OpenAI's existing protocol and opt-in behavior.
+- Added substitution tests/fakes and adapter contract tests.
+- Added no new provider, Docker service, configuration selection, or migration.
+
+### A9.3 — Versioned configuration and `texoryn init`
+
+- Design and implement config schema validation, supported-option discovery,
+  secure secret references, deterministic generation, and upgrade behavior.
+- Expose only providers that pass adapter and integration tests.
+- Preserve current environment-variable compatibility during a documented
+  transition; never emit actual credentials.
+
+### A9.4 — Health and capability discovery
+
+- Keep liveness distinct from readiness and per-provider health.
+- Add bounded, safe checks and static capability declarations for selected
+  adapters. Maintain independent text-layer and OCR health.
+- Report missing optional services without preventing unrelated API startup.
+
+### A9.5+ — Add providers one at a time
+
+Each proposal selects one adapter and defines tests, privacy, compatibility,
+deployment, operational support, and data migration before code changes.
+Potential independent workstreams include PostgreSQL, object storage, alternate
+search, an LLM provider such as Ollama, or a message broker. There is no
+commitment to support every named candidate.
+
+### Future embeddings, vector retrieval, and orchestration
+
+Treat chunking/embeddings/vector storage as a separate data model and index
+migration. Select one embedding runtime and one vector backend at a time.
+Consider LangChain or LangGraph only for a demonstrated orchestration
+requirement; keep domain logic and provider contracts application-owned.
+Frontend work remains a separate API-client milestone.
+
+## Risks and unresolved decisions
+
+1. **Configuration format:** TOML is proposed for a human-edited local config;
+   decide whether it complements or eventually replaces environment-only
+   settings. Define precedence and schema upgrade behavior before `texoryn init`.
+2. **PostgreSQL need and scope:** no current measured requirement justifies
+   implementation. Establish deployment/concurrency needs and decide search
+   semantics before selecting PostgreSQL.
+3. **Search portability:** choose between per-database search adapters,
+   retaining SQLite/FTS as a mode, or an external search system. The existing
+   API ranking and supported syntax may not map exactly.
+4. **Broker role:** determine whether broker delivery is warranted at all.
+   Define outbox, retry, idempotency, duplicate handling, and recovery before
+   selecting RabbitMQ or Kafka.
+5. **Object storage semantics:** specify object lifecycle, versioning,
+   consistency, private staging, compensation, and recovery before adding an
+   adapter.
+6. **Vector stack/model:** no vector DB or embedding model is selected. Evaluate
+   BGE-M3 hardware/model distribution, licensing, dimensions, chunking, and
+   data retention before committing to a backend.
+7. **LLM provider policy:** OpenAI is the only implemented provider. For
+   Ollama/remote alternatives, decide supported structured output, privacy
+   defaults, retry/rate-limit behavior, and model identifiers.
+8. **Frontend and orchestration:** decide whether Texoryn Web or Chainlit is
+   needed and whether direct Python is insufficient before adding frameworks.
+9. **Health contract:** decide readiness semantics and whether component detail
+   is public or operator-only; current `/health` remains liveness.
+10. **Deployment and support matrix:** validate OS/CPU/PDFium and license
+    provenance. The existing bundle targets Linux x86-64; no other runtime is
+    implied.
+11. **Authorization/tenancy:** A1–A8 have no authentication or ownership
+    boundary. Provider modularity does not make shared deployments private or
+    tenant-isolated.
+
+## A9.2 implementation: interfaces and dependency flow
+
+### Implemented interfaces and adapters
+
+| Interface | Location | Current adapter |
+|---|---|---|
+| `DatabaseProvider` | `app/persistence/contracts.py` | `SQLiteDatabase` in `app/infrastructure/database.py`; owns connection/schema checks and engine cleanup. |
+| `DocumentRepository`, `DocumentRecord`, `DocumentPageRecord` | `app/persistence/contracts.py` | `DocumentService` in `app/storage/documents.py`; SQLAlchemy transactions, document/page changes, and status invariants remain in this adapter. |
+| `DocumentStorage` | `app/storage/contracts.py` | `LocalFileStorage` in `app/storage/files.py`; existing generated keys, permissions, atomic publication, path checks, tombstone/restore, and cleanup remain intact. |
+| `ParserProvider` | `app/parsers/contracts.py` | `RustParserAdapter` in `app/parsers/rust.py`; timeout/cancellation, no-shell subprocess, explicit paths, `--ocr never`, strict JSONL validation, and normalized models are unchanged. |
+| `SearchProvider`, `SearchPage`, `SearchResult` | `app/search/contracts.py` | `SearchService` in `app/search/service.py`; FTS5 query parsing, completed-only filtering, BM25, snippets, filtering, and pagination are unchanged. |
+| `ProcessingJobProvider`, `ClaimedJob`, `JobSnapshot` | `app/ingestion/contracts.py` | `ProcessingQueue` in `app/ingestion/queue.py`; transactions, leases, retries, completion, failure, and stale-claim recovery are unchanged. |
+| `LLMProvider` | `app/llm/provider.py` | `OpenAIChatProvider` in `app/llm/openai.py`; explicit selection, timeout, token bounds, structured output, and safe errors remain unchanged. |
+
+`DocumentWorkflow`, `AnswerService`, and `DocumentWorker` now accept protocol
+types. The worker requires its job, storage, and parser dependencies at
+construction and no longer silently builds concrete providers itself.
+Application code uses the existing result/page models; no parallel search,
+parser, or answer data model was introduced.
+
+### Composition roots and lifecycle
+
+- `create_api_runtime` and `create_worker_runtime` in `app/composition.py` are
+  the composition roots for API and worker processes. Both use the same
+  `TEXORYN_*` settings and independently construct the current SQLite and
+  other concrete adapters.
+- `create_app` in `app/main.py` starts the API runtime inside FastAPI lifespan,
+  publishes composed services on `app.state`, and always awaits runtime
+  shutdown. `ApiRuntime.close()` closes its owned HTTP client and database.
+- `app/api/dependencies.py` supplies route dependencies. Routes use `Depends`
+  and can be replaced using FastAPI's `app.dependency_overrides`; this adds no
+  endpoint or response-schema change.
+- `app/__main__.py` delegates worker construction to the worker composition
+  root. `WorkerRuntime` owns database cleanup; worker shutdown and polling
+  semantics remain unchanged.
+- Partial API initialization closes any client already created and disposes
+  its database engine. Worker database/schema initialization failures also
+  dispose the engine before returning the existing safe CLI failure.
+- No provider instances are constructed globally. The module-level ASGI app
+  remains a factory product; resources are created only within lifespan.
+
+### Service boundaries and deliberate deviations
+
+- API/business services receive repository, storage, parser, search, job, and
+  LLM protocols rather than engine/session factories or provider-specific
+  clients. The composition root passes a SQLAlchemy session factory only to
+  persistence adapters; SQLAlchemy queries and FTS5 expressions remain within
+  those concrete adapters.
+- `DocumentRecord` and `DocumentPageRecord` are structural protocols. The
+  current SQLAlchemy repository returns its mapped objects, avoiding a second
+  copy/conversion of A1–A8 data models; consumers depend only on the documented
+  record fields. The ORM mapping itself remains confined to persistence code.
+- `DatabaseProvider` is intentionally limited to connection/schema checks and
+  resource cleanup. Use-case-specific document operations live in
+  `DocumentRepository`; a generic session/UoW abstraction would expose
+  SQLAlchemy or duplicate the existing transaction operations.
+- `ProcessingQueue` remains a separate job contract, even though its SQLite
+  implementation calls the atomic page-persistence helper as part of the same
+  transaction. This preserves current all-or-nothing page/document/job
+  completion semantics.
+- The FTS5, SQLAlchemy, local storage, parser, and OpenAI implementations
+  remain the only adapters. No provider registry, alternate stack setting,
+  schema migration, dependency, external broker, or new API was added.
+
+### Testing and validation strategy
+
+- Runtime-checkable protocol tests verify each existing concrete adapter
+  satisfies its contract.
+- Service tests inject in-memory repository/storage/search/LLM/parser/job
+  fakes; they do not require external parser services or network calls.
+- API tests override a FastAPI provider dependency. Composition tests verify
+  API startup without LLM credentials, worker graph creation, and resource
+  cleanup after successful and failed initialization.
+- Existing integration/regression tests continue to exercise migrated SQLite,
+  upload/storage compensation, parser fixtures, worker leases/retries, FTS5,
+  and fake-LLM RAG.
+
+## Recommendation
+
+The first DI refactor is complete. A9.3 (versioned configuration and
+`texoryn init`) is the next possible task, requiring separate approval. Keep
+SQLite, FTS5, local storage, Rust parsing, database-backed jobs, direct Python
+orchestration, API-only frontend, and optional OpenAI as defaults. Defer
+PostgreSQL, brokers, object storage, vectors, alternate parsers, and frontend
+frameworks until a concrete need and data/deployment plan exist.

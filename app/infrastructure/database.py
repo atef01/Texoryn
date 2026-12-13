@@ -6,6 +6,33 @@ from typing import Any
 from sqlalchemy import URL, Engine, create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.config import Settings
+from app.persistence.contracts import DatabaseProvider
+
+
+class SQLiteDatabase(DatabaseProvider):
+    """Process-owned SQLite engine and session factory."""
+
+    def __init__(self, settings: Settings) -> None:
+        if settings.database_path is None:
+            raise RuntimeError("database path is not configured")
+        self.engine = create_database_engine(settings.database_path)
+        try:
+            self.sessions = create_session_factory(self.engine)
+        except BaseException:
+            self.engine.dispose()
+            raise
+
+    def check_connection(self) -> None:
+        with self.engine.connect() as connection:
+            connection.exec_driver_sql("SELECT 1")
+
+    def verify_processing_schema(self) -> None:
+        verify_processing_schema(self.engine)
+
+    def close(self) -> None:
+        dispose_database_engine(self.engine)
+
 
 def create_database_engine(database_path: Path) -> Engine:
     """Create the configured SQLite database engine without creating schema objects."""
@@ -42,3 +69,9 @@ def create_session_factory(engine: Engine) -> sessionmaker[Session]:
 def dispose_database_engine(engine: Engine) -> None:
     """Close pooled database connections during application shutdown."""
     engine.dispose()
+
+
+def verify_processing_schema(engine: Engine) -> None:
+    """Verify the durable worker table exists without exposing ORM details to the CLI."""
+    with engine.connect() as connection:
+        connection.exec_driver_sql("SELECT id FROM processing_jobs LIMIT 1")

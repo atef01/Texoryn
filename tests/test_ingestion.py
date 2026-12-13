@@ -18,12 +18,14 @@ from sqlalchemy import Engine, inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.composition import create_worker_runtime
 from app.core.config import Settings
 from app.infrastructure.database import create_database_engine, create_session_factory
 from app.ingestion.queue import ProcessingQueue, ProcessingQueueError
 from app.ingestion.worker import DocumentWorker
 from app.main import create_app
 from app.parsers.models import ExtractedPage
+from app.parsers.rust import RustParserAdapter
 from app.storage.documents import DocumentService
 from app.storage.files import FileStorageError, LocalFileStorage
 from app.storage.models import Document, DocumentPage, ProcessingJob
@@ -245,10 +247,10 @@ def test_worker_marks_missing_stored_pdf_as_failed(
         document_storage_dir=tmp_path / "private",
     )
     worker = DocumentWorker(
-        sessions,
         settings,
         queue=queue,
         files=LocalFileStorage(settings.document_storage_dir),
+        parser=RustParserAdapter(settings),
     )
 
     assert asyncio.run(worker.run_once())
@@ -282,14 +284,19 @@ def test_worker_run_stops_cleanly_when_shutdown_event_is_set(
     database: tuple[Engine, sessionmaker[Session], DocumentService, ProcessingQueue],
     tmp_path: Path,
 ) -> None:
-    _engine, sessions, _documents, queue = database
+    _engine, _sessions, _documents, queue = database
     settings = Settings(
         environment="test",
         data_dir=tmp_path,
         document_storage_dir=tmp_path / "private",
         worker_poll_interval_seconds=0.1,
     )
-    worker = DocumentWorker(sessions, settings, queue=queue)
+    worker = DocumentWorker(
+        settings,
+        queue=queue,
+        files=LocalFileStorage(tmp_path / "private"),
+        parser=RustParserAdapter(settings),
+    )
 
     async def stop_worker() -> None:
         stop = asyncio.Event()
@@ -337,7 +344,12 @@ def test_worker_cancellation_releases_lease_and_cleans_parser_workspace(
         pdfium_dir=pdfium,
         parser_timeout_seconds=10,
     )
-    worker = DocumentWorker(sessions, settings, queue=queue, files=files)
+    worker = DocumentWorker(
+        settings,
+        queue=queue,
+        files=files,
+        parser=RustParserAdapter(settings),
+    )
 
     async def cancel_worker() -> None:
         task = asyncio.create_task(worker.run_once())
@@ -457,8 +469,11 @@ def test_end_to_end_upload_enqueue_worker_and_metadata(tmp_path: Path) -> None:
                 ]
                 assert len(stored_files) == 1
 
-                worker = DocumentWorker(application.state.database_sessions, settings)
-                assert await worker.run_once()
+                worker_runtime = create_worker_runtime(settings)
+                try:
+                    assert await worker_runtime.worker.run_once()
+                finally:
+                    worker_runtime.close()
                 detail = await client.get(f"/api/v1/documents/{document_id}")
                 assert detail.status_code == 200
                 metadata = detail.json()["data"]

@@ -4,6 +4,59 @@
 
 Phase 0 repository setup is complete. Tasks A2 and A3 established the FastAPI foundation and Rust parser adapter. Task A4 added SQLite document/page persistence and Alembic migrations. Task A5 added PDF upload and private storage. Task A6 added a durable SQLite processing queue, a separate worker process, Rust parser execution, and atomic page persistence. Task A7 added SQLite FTS5 page-level search. Task A8 added stateless lexical RAG answers with validated page citations and an explicitly configured OpenAI provider. OCR, embeddings, semantic retrieval, authentication, conversation history, and the user interface remain unimplemented.
 
+Task A9.1 completed a documentation-only provider architecture audit and design in `docs/provider-architecture-audit.md` and `docs/provider-architecture.md`. It did not add provider interfaces or adapters to source code. SQLite, FTS5, the external Rust parser, local filesystem storage, database-backed jobs, direct Python RAG orchestration, API-only frontend, and optional OpenAI remain the only implemented choices; every future provider is unsupported until its adapter is implemented and tested.
+
+Task A9.2 has since introduced typed contracts and dependency injection around
+those existing implementations only. No alternative provider has been added.
+
+## Task A9.1: provider architecture audit and design
+
+Status: design complete; no implementation authorized by this task.
+
+Deliverables:
+
+- Audited coupling and current provider support against A1–A8 code.
+- Defined proposed narrow contracts, composition/lifecycle, health/capability
+  concepts, compatibility constraints, migration approach, and Docker process
+  boundaries.
+- Added a future versioned configuration example for `texoryn init`; current
+  A1–A8 still use `TEXORYN_*` settings and do not implement `texoryn init`.
+- Recorded risks, unresolved choices, and incremental implementation phases.
+
+The detailed design is in `docs/provider-architecture.md`. At the A9.1
+checkpoint, A9.2 was the proposed next implementation; it is now completed
+below.
+
+## Task A9.2: dependency injection for existing components
+
+Status: implemented. No provider-selection configuration, new provider,
+dependency, endpoint, or database migration was introduced.
+
+Completed:
+
+- Added native `typing.Protocol` contracts for database lifecycle,
+  document/page persistence, private storage, parser, search, durable jobs, and
+  LLM generation. Existing concrete adapters satisfy those contracts.
+- Updated `DocumentWorkflow`, `AnswerService`, and `DocumentWorker` to receive
+  application-level contracts. Worker dependencies are explicit rather than
+  constructed as hidden defaults.
+- Added API and worker composition roots in `app/composition.py`, preserving
+  the existing `TEXORYN_*` settings and SQLite/local/Rust/FTS5/database-job/
+  optional-OpenAI defaults.
+- Added FastAPI dependency providers and route-level override support without
+  changing endpoint contracts.
+- Added explicit cleanup for API/worker database resources and the owned LLM
+  client, including partial initialization failure.
+- Added adapter contract, fake-service, dependency-override, worker
+  composition, optional-LLM startup, and resource-cleanup tests.
+
+SQLAlchemy models remain the concrete persistence adapter's objects and are
+consumed through structural record protocols; no parallel document/page model
+conversion was added. The database lifecycle protocol stays deliberately
+narrow, while use-case-specific transactions remain in the document repository
+and separate job provider. See `docs/provider-architecture.md` for exact
+interfaces and implementation details.
+
 ## Phase 0: repository setup
 
 Status: complete.
@@ -191,4 +244,12 @@ Objectives:
 
 ## Next implementation approval point
 
-Task A8 is implemented. The next task should be separately approved and should choose among deployment artifact/runtime verification, independent health probes, OCR recovery, Phase 3 chunking/embeddings, or frontend work. Keep the Rust parser as Texoryn's default PDF extraction provider. OCR recovery must verify PNG rendering on the approved runtime and resolve French data availability; `auto` requires Arabic, French, and English models. It must not be enabled by this text-layer worker.
+Task A9.2 is implemented and preserves existing defaults and API/data behavior.
+The next recommended approval is A9.3, versioned configuration and
+`texoryn init`, which must expose only adapters that are actually implemented
+and tested. PostgreSQL, alternate search/storage, brokers, embeddings/vector
+search, OCR recovery, Docker deployment, health probes, and frontends remain
+separately scoped tasks. Keep the Rust parser as Texoryn's default PDF
+extraction provider. OCR recovery must verify PNG rendering on the approved
+runtime and resolve French data availability; `auto` requires Arabic, French,
+and English models. It must not be enabled by the existing text-layer worker.

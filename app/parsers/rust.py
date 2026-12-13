@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from app.core.config import Settings
+from app.parsers.contracts import ParserProvider
 from app.parsers.errors import ParserErrorCode, ParserExecutionError
 from app.parsers.models import (
     ExtractedPage,
@@ -50,7 +51,7 @@ class _OutputLimitExceeded(Exception):
         self.stream = stream
 
 
-class RustParserAdapter:
+class RustParserAdapter(ParserProvider):
     """Runs the configured parser with OCR disabled and validates its JSONL output."""
 
     def __init__(

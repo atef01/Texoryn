@@ -3,7 +3,6 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-import httpx
 from fastapi import FastAPI
 
 from app import __version__
@@ -13,21 +12,10 @@ from app.api.routes.answers import router as answers_router
 from app.api.routes.documents import router as documents_router
 from app.api.routes.search import router as search_router
 from app.api.routes.system import router as system_router
+from app.composition import create_api_runtime
 from app.core.config import Settings, get_settings
-from app.infrastructure.database import (
-    create_database_engine,
-    create_session_factory,
-    dispose_database_engine,
-)
 from app.infrastructure.logging import configure_logging
-from app.ingestion.queue import ProcessingQueue
-from app.llm.openai import OpenAIChatProvider
 from app.llm.provider import LLMProvider
-from app.retrieval.service import AnswerService
-from app.search.service import SearchService
-from app.services.documents import DocumentWorkflow
-from app.storage.documents import DocumentService
-from app.storage.files import LocalFileStorage
 
 
 def create_app(
@@ -40,54 +28,20 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        if resolved_settings.database_path is None:
-            raise RuntimeError("database path is not configured")
-        engine = create_database_engine(resolved_settings.database_path)
-        provider_client: httpx.AsyncClient | None = None
+        runtime = await create_api_runtime(
+            resolved_settings,
+            llm_provider=llm_provider,
+        )
         try:
-            with engine.connect() as connection:
-                connection.exec_driver_sql("SELECT 1")
-            app.state.database_engine = engine
-            app.state.database_sessions = create_session_factory(engine)
-            app.state.processing_queue = ProcessingQueue(app.state.database_sessions)
-            app.state.search_service = SearchService(app.state.database_sessions)
-            resolved_provider = llm_provider
-            if (
-                resolved_provider is None
-                and resolved_settings.llm_provider == "openai"
-                and resolved_settings.llm_api_key is not None
-            ):
-                provider_client = httpx.AsyncClient(
-                    timeout=httpx.Timeout(resolved_settings.llm_timeout_seconds),
-                    limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
-                    follow_redirects=False,
-                )
-                resolved_provider = OpenAIChatProvider(
-                    provider_client,
-                    api_key=resolved_settings.llm_api_key.get_secret_value(),
-                    model=resolved_settings.llm_model,
-                )
-            if resolved_settings.document_storage_dir is None:
-                raise RuntimeError("document storage path is not configured")
-            document_service = DocumentService(app.state.database_sessions)
-            app.state.document_workflow = DocumentWorkflow(
-                document_service,
-                LocalFileStorage(resolved_settings.document_storage_dir),
-            )
-            app.state.answer_service = AnswerService(
-                app.state.search_service,
-                document_service,
-                resolved_provider,
-                max_retrieval_pages=resolved_settings.rag_max_retrieval_pages,
-                max_context_chars=resolved_settings.rag_max_context_chars,
-                max_page_chars=resolved_settings.rag_max_page_chars,
-                max_output_tokens=resolved_settings.llm_max_output_tokens,
-            )
+            app.state.database_engine = runtime.engine
+            app.state.database_sessions = runtime.sessions
+            app.state.processing_queue = runtime.processing_queue
+            app.state.search_service = runtime.search_service
+            app.state.document_workflow = runtime.document_workflow
+            app.state.answer_service = runtime.answer_service
             yield
         finally:
-            if provider_client is not None:
-                await provider_client.aclose()
-            dispose_database_engine(engine)
+            await runtime.close()
 
     app = FastAPI(
         title="Texoryn",

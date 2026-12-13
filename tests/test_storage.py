@@ -16,6 +16,7 @@ from app.core.config import Settings
 from app.infrastructure.database import create_database_engine, create_session_factory
 from app.main import create_app
 from app.parsers.models import ExtractedPage
+from app.persistence.contracts import PersistenceError
 from app.storage.documents import (
     DocumentNotFoundError,
     DocumentService,
@@ -309,7 +310,7 @@ def test_page_replacement_rolls_back_after_database_failure(
             "BEGIN SELECT RAISE(ABORT, 'simulated failure'); END"
         )
 
-    with pytest.raises(IntegrityError):
+    with pytest.raises(PersistenceError):
         service.save_extracted_pages(document_id, _pages("new page"))
 
     assert service.get_document(document_id).status == "processing"

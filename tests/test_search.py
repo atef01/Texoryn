@@ -10,13 +10,13 @@ from alembic import command
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import Engine, select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.infrastructure.database import create_database_engine, create_session_factory
 from app.main import create_app
 from app.parsers.models import ExtractedPage
+from app.persistence.contracts import PersistenceError
 from app.search.service import SearchQueryError, SearchService
 from app.storage.documents import DocumentService, DocumentStatus
 from app.storage.models import Document, DocumentPage
@@ -244,7 +244,7 @@ def test_atomic_page_replacement_and_rollback_preserve_fts_rows(
             "BEGIN SELECT RAISE(ABORT, 'simulated failure'); END"
         )
 
-    with pytest.raises(IntegrityError):
+    with pytest.raises(PersistenceError):
         documents.save_extracted_pages(document_id, _pages("uncommitted replacement"))
     assert documents.get_pages(document_id)[0].text == "previous complete result"
     documents.transition_status(

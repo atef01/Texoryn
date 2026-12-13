@@ -10,6 +10,14 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.search.contracts import (
+    SearchPage,
+    SearchProvider,
+    SearchQueryError,
+    SearchResult,
+    SearchServiceError,
+)
+
 _MAX_QUERY_LENGTH = 256
 _MAX_PAGE = 1_000_000
 _MAX_PAGE_SIZE = 100
@@ -63,47 +71,13 @@ _RESULTS_SQL = text(
 )
 
 
-class SearchQueryError(ValueError):
-    """A search query or pagination input is invalid."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-
-
-class SearchServiceError(RuntimeError):
-    """A safe search backend failure."""
-
-
-@dataclass(frozen=True, slots=True)
-class SearchResult:
-    document_id: str
-    original_filename: str
-    page_number: int
-    page_text: str
-    snippet: str
-    score: float
-    language: str
-    extractor: str
-    document_created_at: datetime
-
-
-@dataclass(frozen=True, slots=True)
-class SearchPage:
-    query: str
-    total: int
-    page: int
-    page_size: int
-    results: tuple[SearchResult, ...]
-
-
 @dataclass(frozen=True, slots=True)
 class _Token:
     kind: str
     expression: str
 
 
-class SearchService:
+class SearchService(SearchProvider):
     """Search completed page records using FTS5 BM25 and bounded pagination."""
 
     def __init__(self, sessions: sessionmaker[Session]) -> None:

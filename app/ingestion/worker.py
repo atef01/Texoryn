@@ -5,12 +5,19 @@ import logging
 import signal
 from uuid import uuid4
 
-from sqlalchemy.orm import Session, sessionmaker
-
 from app.core.config import Settings
-from app.ingestion.queue import ClaimedJob, ProcessingQueue, ProcessingQueueError
-from app.parsers import ParserExecutionError, RustParserAdapter
-from app.storage.files import FileStorageError, LocalFileStorage, StoredFileMissingError
+from app.ingestion.contracts import (
+    ClaimedJob,
+    ProcessingJobProvider,
+    ProcessingQueueError,
+)
+from app.parsers.contracts import ParserProvider
+from app.parsers.errors import ParserExecutionError
+from app.storage.contracts import (
+    DocumentStorage,
+    FileStorageError,
+    StoredFileMissingError,
+)
 
 logger = logging.getLogger("texoryn.worker")
 
@@ -20,19 +27,16 @@ class DocumentWorker:
 
     def __init__(
         self,
-        sessions: sessionmaker[Session],
         settings: Settings,
         *,
-        queue: ProcessingQueue | None = None,
-        files: LocalFileStorage | None = None,
-        parser: RustParserAdapter | None = None,
+        queue: ProcessingJobProvider,
+        files: DocumentStorage,
+        parser: ParserProvider,
     ) -> None:
-        if settings.document_storage_dir is None:
-            raise ValueError("document storage path is not configured")
         self._settings = settings
-        self._queue = queue or ProcessingQueue(sessions)
-        self._files = files or LocalFileStorage(settings.document_storage_dir)
-        self._parser = parser or RustParserAdapter(settings)
+        self._queue = queue
+        self._files = files
+        self._parser = parser
         self._worker_id = uuid4().hex
 
     async def run_once(self) -> bool:

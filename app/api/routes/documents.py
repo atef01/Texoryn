@@ -2,9 +2,10 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, File, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from starlette.concurrency import run_in_threadpool
 
+from app.api.dependencies import get_document_workflow, get_processing_jobs
 from app.api.errors import APIError
 from app.api.schemas import (
     DocumentDeleted,
@@ -16,24 +17,17 @@ from app.api.schemas import (
     ProcessingJobMetadata,
     ProcessingJobResponse,
 )
-from app.ingestion.queue import ProcessingQueue, ProcessingQueueError
+from app.ingestion.contracts import ProcessingJobProvider, ProcessingQueueError
+from app.persistence.contracts import DocumentRecord
 from app.services.documents import DocumentWorkflow, DocumentWorkflowError
+from app.storage.contracts import FileStorageError
 from app.storage.documents import DocumentBusyError, DocumentNotFoundError, DocumentServiceError
-from app.storage.files import FileStorageError, UploadRejectedError
-from app.storage.models import Document
+from app.storage.files import UploadRejectedError
 
 router = APIRouter(prefix="/api/v1/documents", tags=["documents"])
 
 
-def _workflow(request: Request) -> DocumentWorkflow:
-    return request.app.state.document_workflow
-
-
-def _processing_queue(request: Request) -> ProcessingQueue:
-    return request.app.state.processing_queue
-
-
-def _metadata(document: Document) -> DocumentMetadata:
+def _metadata(document: DocumentRecord) -> DocumentMetadata:
     return DocumentMetadata(
         id=document.id,
         original_filename=document.original_filename,
@@ -55,6 +49,7 @@ def _metadata(document: Document) -> DocumentMetadata:
 async def upload_document(
     request: Request,
     files: Annotated[list[UploadFile], File(alias="file")],
+    workflow: Annotated[DocumentWorkflow, Depends(get_document_workflow)],
 ) -> DocumentResponse:
     if len(files) != 1:
         raise APIError(422, "invalid_file_count", "Exactly one PDF file must be uploaded.")
@@ -62,7 +57,7 @@ async def upload_document(
     settings = request.app.state.settings
     try:
         document = await run_in_threadpool(
-            _workflow(request).upload,
+            workflow.upload,
             file.file,
             filename=file.filename,
             content_type=file.content_type,
@@ -89,12 +84,12 @@ async def upload_document(
 
 @router.get("", response_model=DocumentListResponse)
 def list_documents(
-    request: Request,
+    workflow: Annotated[DocumentWorkflow, Depends(get_document_workflow)],
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> DocumentListResponse:
     try:
-        documents = _workflow(request).list_documents(limit=limit, offset=offset)
+        documents = workflow.list_documents(limit=limit, offset=offset)
     except DocumentWorkflowError as exc:
         raise APIError(500, exc.code, exc.message) from None
     return DocumentListResponse(
@@ -107,9 +102,12 @@ def list_documents(
 
 
 @router.get("/{document_id}", response_model=DocumentResponse)
-def get_document(request: Request, document_id: str) -> DocumentResponse:
+def get_document(
+    document_id: str,
+    workflow: Annotated[DocumentWorkflow, Depends(get_document_workflow)],
+) -> DocumentResponse:
     try:
-        document = _workflow(request).get_document(document_id)
+        document = workflow.get_document(document_id)
     except DocumentNotFoundError:
         raise APIError(404, "not_found", "Document was not found.") from None
     except DocumentServiceError:
@@ -124,9 +122,13 @@ def get_document(request: Request, document_id: str) -> DocumentResponse:
     response_model=ProcessingJobResponse,
     status_code=202,
 )
-def process_document(request: Request, document_id: str) -> ProcessingJobResponse:
+def process_document(
+    request: Request,
+    document_id: str,
+    queue: Annotated[ProcessingJobProvider, Depends(get_processing_jobs)],
+) -> ProcessingJobResponse:
     try:
-        job = _processing_queue(request).enqueue(
+        job = queue.enqueue(
             document_id,
             max_attempts=request.app.state.settings.worker_max_attempts,
         )
@@ -162,9 +164,12 @@ def process_document(request: Request, document_id: str) -> ProcessingJobRespons
 
 
 @router.delete("/{document_id}", response_model=DocumentDeletedResponse)
-def delete_document(request: Request, document_id: str) -> DocumentDeletedResponse:
+def delete_document(
+    document_id: str,
+    workflow: Annotated[DocumentWorkflow, Depends(get_document_workflow)],
+) -> DocumentDeletedResponse:
     try:
-        _workflow(request).delete(document_id)
+        workflow.delete(document_id)
     except DocumentNotFoundError:
         raise APIError(404, "not_found", "Document was not found.") from None
     except DocumentBusyError:

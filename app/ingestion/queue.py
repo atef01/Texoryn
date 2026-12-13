@@ -1,7 +1,6 @@
 """Durable, SQLite-backed processing job state transitions."""
 
 import re
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -9,6 +8,12 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.ingestion.contracts import (
+    ClaimedJob,
+    JobSnapshot,
+    ProcessingJobProvider,
+    ProcessingQueueError,
+)
 from app.parsers.models import ExtractedPage
 from app.storage.documents import (
     DocumentNotFoundError,
@@ -21,36 +26,7 @@ from app.storage.models import Document, ProcessingJob
 _ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,99}$")
 
 
-class ProcessingQueueError(RuntimeError):
-    """Safe queue failure with a stable application code."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-
-
-@dataclass(frozen=True, slots=True)
-class JobSnapshot:
-    id: str
-    document_id: str
-    status: str
-    attempt_count: int
-    created_at: datetime
-    updated_at: datetime
-    completed_at: datetime | None
-    error_code: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class ClaimedJob:
-    id: str
-    document_id: str
-    storage_key: str
-    attempt_count: int
-    worker_id: str
-
-
-class ProcessingQueue:
+class ProcessingQueue(ProcessingJobProvider):
     """Enqueue and claim one durable processing job per document."""
 
     def __init__(self, sessions: sessionmaker[Session]) -> None:

@@ -2,29 +2,26 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query
 
+from app.api.dependencies import get_search_provider
 from app.api.errors import APIError
 from app.api.schemas import SearchData, SearchResponse, SearchResultMetadata
-from app.search.service import SearchQueryError, SearchService, SearchServiceError
+from app.search.contracts import SearchProvider, SearchQueryError, SearchServiceError
 
 router = APIRouter(prefix="/api/v1/search", tags=["search"])
 
 
-def _service(request: Request) -> SearchService:
-    return request.app.state.search_service
-
-
 @router.get("", response_model=SearchResponse)
 def search_documents(
-    request: Request,
+    search: Annotated[SearchProvider, Depends(get_search_provider)],
     q: Annotated[str, Query(min_length=1, max_length=256)],
     page: Annotated[int, Query(ge=1, le=1_000_000)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     document_id: Annotated[str | None, Query(max_length=36)] = None,
 ) -> SearchResponse:
     try:
-        result = _service(request).search(
+        result = search.search(
             q,
             page=page,
             page_size=page_size,

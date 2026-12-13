@@ -1,5 +1,6 @@
 """External parser integrations and result models."""
 
+from app.parsers.contracts import ParserProvider
 from app.parsers.errors import ParserError, ParserErrorCode, ParserExecutionError
 from app.parsers.models import (
     ExtractedPage,
@@ -16,6 +17,7 @@ __all__ = [
     "ParserExecutionError",
     "ParserExecutionMetadata",
     "ParserLanguage",
+    "ParserProvider",
     "ParserResult",
     "RustParserAdapter",
 ]

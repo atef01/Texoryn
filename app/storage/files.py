@@ -4,10 +4,17 @@ import hashlib
 import os
 import re
 import stat
-from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 from uuid import uuid4
+
+from app.storage.contracts import (
+    DocumentStorage,
+    FileStorageError,
+    PendingFileDeletion,
+    StoredFile,
+    StoredFileMissingError,
+)
 
 _STORAGE_KEY_RE = re.compile(r"^[0-9a-f]{32}$")
 _PDF_SIGNATURE = b"%PDF-"
@@ -25,28 +32,7 @@ class UploadRejectedError(Exception):
         self.status_code = status_code
 
 
-class FileStorageError(Exception):
-    """A local storage operation failed without exposing filesystem details."""
-
-
-class StoredFileMissingError(FileStorageError):
-    """A document's generated storage object is missing."""
-
-
-@dataclass(frozen=True)
-class StoredFile:
-    storage_key: str
-    file_size: int
-    sha256: str
-
-
-@dataclass(frozen=True)
-class PendingFileDeletion:
-    storage_key: str
-    tombstone_key: str | None
-
-
-class LocalFileStorage:
+class LocalFileStorage(DocumentStorage):
     """Store generated-key files under one private, non-public directory."""
 
     def __init__(self, root: Path) -> None:

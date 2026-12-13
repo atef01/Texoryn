@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 
 from app.llm.provider import (
+    LLMProvider,
     ProviderCompletion,
     ProviderRateLimited,
     ProviderTimeout,
@@ -17,7 +18,7 @@ _ENDPOINT = "https://api.openai.com/v1/chat/completions"
 _MAX_RESPONSE_BYTES = 256 * 1024
 
 
-class OpenAIChatProvider:
+class OpenAIChatProvider(LLMProvider):
     """One explicitly configured OpenAI-compatible Chat Completions provider."""
 
     def __init__(self, client: httpx.AsyncClient, *, api_key: str, model: str) -> None:

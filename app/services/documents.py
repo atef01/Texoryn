@@ -2,15 +2,18 @@
 
 from typing import BinaryIO
 
-from sqlalchemy.exc import SQLAlchemyError
-
-from app.storage.documents import DocumentNotFoundError, DocumentService, DocumentServiceError
-from app.storage.files import (
+from app.persistence.contracts import (
+    DocumentNotFoundError,
+    DocumentRecord,
+    DocumentRepository,
+    DocumentServiceError,
+    PersistenceError,
+)
+from app.storage.contracts import (
+    DocumentStorage,
     FileStorageError,
-    LocalFileStorage,
     PendingFileDeletion,
 )
-from app.storage.models import Document
 
 
 class DocumentWorkflowError(Exception):
@@ -23,9 +26,9 @@ class DocumentWorkflowError(Exception):
 
 
 class DocumentWorkflow:
-    """Owns ordering and compensation across the file store and SQLite."""
+    """Owns ordering and compensation across document persistence and storage."""
 
-    def __init__(self, documents: DocumentService, files: LocalFileStorage) -> None:
+    def __init__(self, documents: DocumentRepository, files: DocumentStorage) -> None:
         self._documents = documents
         self._files = files
 
@@ -36,7 +39,7 @@ class DocumentWorkflow:
         filename: str | None,
         content_type: str | None,
         max_size_bytes: int,
-    ) -> Document:
+    ) -> DocumentRecord:
         stored = self._files.store_pdf(
             source,
             filename=filename,
@@ -64,23 +67,28 @@ class DocumentWorkflow:
                 "The uploaded document could not be recorded.",
             ) from None
 
-    def get_document(self, document_id: str) -> Document:
+    def get_document(self, document_id: str) -> DocumentRecord:
         try:
             return self._documents.get_document(document_id)
         except (DocumentNotFoundError, DocumentServiceError):
             raise
-        except SQLAlchemyError:
+        except PersistenceError:
             raise DocumentWorkflowError(
                 "database_error",
                 "Document metadata could not be retrieved.",
             ) from None
 
-    def list_documents(self, *, limit: int, offset: int) -> tuple[Document, ...]:
+    def list_documents(
+        self,
+        *,
+        limit: int,
+        offset: int,
+    ) -> tuple[DocumentRecord, ...]:
         try:
             return self._documents.list_documents(limit=limit, offset=offset)
         except DocumentServiceError:
             raise
-        except SQLAlchemyError:
+        except PersistenceError:
             raise DocumentWorkflowError(
                 "database_error",
                 "Documents could not be listed.",
@@ -91,7 +99,7 @@ class DocumentWorkflow:
             document = self._documents.get_document(document_id)
         except (DocumentNotFoundError, DocumentServiceError):
             raise
-        except SQLAlchemyError:
+        except PersistenceError:
             raise DocumentWorkflowError(
                 "database_error",
                 "Document metadata could not be retrieved.",

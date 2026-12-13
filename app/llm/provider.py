@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 
 class LLMProviderError(RuntimeError):
@@ -32,6 +32,7 @@ class ProviderCompletion:
     model: str
 
 
+@runtime_checkable
 class LLMProvider(Protocol):
     """Asynchronous interface used by the retrieval-augmented answer service."""
 
