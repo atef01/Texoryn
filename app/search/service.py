@@ -83,6 +83,21 @@ class SearchService(SearchProvider):
     def __init__(self, sessions: sessionmaker[Session]) -> None:
         self._sessions = sessions
 
+    def check_available(self) -> bool:
+        """Validate FTS5 with a read-only query that cannot return document text."""
+        try:
+            with self._sessions() as session:
+                session.execute(
+                    text(
+                        "SELECT rowid FROM document_pages_fts "
+                        "WHERE document_pages_fts MATCH :query LIMIT 1"
+                    ),
+                    {"query": "texorynhealthprobe"},
+                )
+        except SQLAlchemyError:
+            return False
+        return True
+
     def search(
         self,
         query: str,

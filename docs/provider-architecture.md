@@ -167,19 +167,20 @@ Separate three concepts:
    extraction, search supports phrase queries, or a provider supports
    structured output. It describes adapter functionality, not live health.
 2. **Health probe:** bounded observation of a configured dependency (for
-   example, database connection, parser executable/PDFium loadability, LLM
-   connectivity when explicitly enabled). Probes must not disclose secrets or
-   document contents.
+   example, database connection, parser executable/PDFium asset presence, or
+   local LLM credential configuration). Probes must not disclose secrets or
+   document contents; Texoryn does not probe OpenAI connectivity.
 3. **Application readiness:** whether required dependencies for the selected
    mode are available. An optional, unused LLM must not prevent API startup.
 
-Keep `/health` as liveness unless an explicit compatibility-safe change is
-approved. A future readiness/capabilities surface should identify required vs
-optional components and report each status independently. Text-layer and OCR
-health must never be merged: current extraction forces `--ocr never`, while
-OCR remains blocked by PNG encoding and incomplete trained data (`fra` absent;
-`auto` requires `ara`, `fra`, and `eng`). Capability reporting must not call
-OCR healthy until its runtime/data probes pass.
+`/health` remains process liveness. A9.4 adds `/health/ready`,
+`/health/dependencies`, and `/api/v1/capabilities`; the exact status semantics
+and response contracts are in [`health-and-capabilities.md`](health-and-capabilities.md).
+Readiness requires only the database and local storage. Detailed status keeps
+text-layer extraction separate from OCR: extraction continues to force
+`--ocr never`, while OCR remains disabled and blocked by PNG encoding failure,
+missing bundled French trained data, and `auto` requiring Arabic, French, and
+English data.
 
 ## Initial adapter mapping and support status
 
@@ -384,10 +385,23 @@ See `docs/configuration.md`.
 
 ### A9.4 — Health and capability discovery
 
-- Keep liveness distinct from readiness and per-provider health.
-- Add bounded, safe checks and static capability declarations for selected
-  adapters. Maintain independent text-layer and OCR health.
-- Report missing optional services without preventing unrelated API startup.
+Status: implemented without changing existing endpoints or data behavior.
+
+- Preserved `/health` as dependency-independent liveness; added bounded
+  `/health/ready` and detailed `/health/dependencies` checks.
+- Added versioned `/api/v1/capabilities`, deriving provider identifiers from
+  validated runtime settings and reporting supported, configured, and locally
+  available features separately.
+- Extended existing adapter protocols with narrow read-only availability
+  probes and composed `SystemStatusService` through the existing API runtime.
+- OpenAI configuration is reported without making network calls; worker
+  process liveness is not inferred from the database queue.
+- Text-layer and OCR statuses remain independent; OCR is not supported or
+  available in this runtime.
+- Added fake-probe and API tests for bounded checks, sanitization,
+  configuration, deterministic output, and offline behavior.
+- No migration, third-party dependency, worker registry, or alternate provider
+  was added. See [`health-and-capabilities.md`](health-and-capabilities.md).
 
 ### A9.5+ — Add providers one at a time
 
@@ -407,9 +421,9 @@ Frontend work remains a separate API-client milestone.
 
 ## Risks and unresolved decisions
 
-1. **Configuration format:** TOML is proposed for a human-edited local config;
-   decide whether it complements or eventually replaces environment-only
-   settings. Define precedence and schema upgrade behavior before `texoryn init`.
+1. **Configuration evolution:** A9.3 established strict version 1 YAML and
+   precedence. Config migration is not implemented; define and test explicit
+   schema upgrades before introducing a later version.
 2. **PostgreSQL need and scope:** no current measured requirement justifies
    implementation. Establish deployment/concurrency needs and decide search
    semantics before selecting PostgreSQL.
@@ -430,8 +444,10 @@ Frontend work remains a separate API-client milestone.
    defaults, retry/rate-limit behavior, and model identifiers.
 8. **Frontend and orchestration:** decide whether Texoryn Web or Chainlit is
    needed and whether direct Python is insufficient before adding frameworks.
-9. **Health contract:** decide readiness semantics and whether component detail
-   is public or operator-only; current `/health` remains liveness.
+9. **Health contract:** A9.4 makes sanitized dependency status and capabilities
+   public. Worker process liveness is intentionally not observable; adding
+   authenticated or distributed operational telemetry would require a
+   separately scoped design.
 10. **Deployment and support matrix:** validate OS/CPU/PDFium and license
     provenance. The existing bundle targets Linux x86-64; no other runtime is
     implied.
@@ -445,12 +461,12 @@ Frontend work remains a separate API-client milestone.
 
 | Interface | Location | Current adapter |
 |---|---|---|
-| `DatabaseProvider` | `app/persistence/contracts.py` | `SQLiteDatabase` in `app/infrastructure/database.py`; owns connection/schema checks and engine cleanup. |
+| `DatabaseProvider` | `app/persistence/contracts.py` | `SQLiteDatabase` in `app/infrastructure/database.py`; owns connection/application-schema checks and engine cleanup. |
 | `DocumentRepository`, `DocumentRecord`, `DocumentPageRecord` | `app/persistence/contracts.py` | `DocumentService` in `app/storage/documents.py`; SQLAlchemy transactions, document/page changes, and status invariants remain in this adapter. |
-| `DocumentStorage` | `app/storage/contracts.py` | `LocalFileStorage` in `app/storage/files.py`; existing generated keys, permissions, atomic publication, path checks, tombstone/restore, and cleanup remain intact. |
-| `ParserProvider` | `app/parsers/contracts.py` | `RustParserAdapter` in `app/parsers/rust.py`; timeout/cancellation, no-shell subprocess, explicit paths, `--ocr never`, strict JSONL validation, and normalized models are unchanged. |
-| `SearchProvider`, `SearchPage`, `SearchResult` | `app/search/contracts.py` | `SearchService` in `app/search/service.py`; FTS5 query parsing, completed-only filtering, BM25, snippets, filtering, and pagination are unchanged. |
-| `ProcessingJobProvider`, `ClaimedJob`, `JobSnapshot` | `app/ingestion/contracts.py` | `ProcessingQueue` in `app/ingestion/queue.py`; transactions, leases, retries, completion, failure, and stale-claim recovery are unchanged. |
+| `DocumentStorage` | `app/storage/contracts.py` | `LocalFileStorage` in `app/storage/files.py`; includes a non-mutating accessibility probe; existing generated keys, permissions, atomic publication, path checks, tombstone/restore, and cleanup remain intact. |
+| `ParserProvider` | `app/parsers/contracts.py` | `RustParserAdapter` in `app/parsers/rust.py`; includes a local executable/PDFium check without launching the parser; extraction behavior remains unchanged. |
+| `SearchProvider`, `SearchPage`, `SearchResult` | `app/search/contracts.py` | `SearchService` in `app/search/service.py`; includes a read-only FTS5 probe; query parsing, completed-only filtering, BM25, snippets, filtering, and pagination are unchanged. |
+| `ProcessingJobProvider`, `ClaimedJob`, `JobSnapshot` | `app/ingestion/contracts.py` | `ProcessingQueue` in `app/ingestion/queue.py`; includes a read-only queue-schema probe; transactions, leases, retries, completion, failure, and stale-claim recovery are unchanged. |
 | `LLMProvider` | `app/llm/provider.py` | `OpenAIChatProvider` in `app/llm/openai.py`; explicit selection, timeout, token bounds, structured output, and safe errors remain unchanged. |
 
 `DocumentWorkflow`, `AnswerService`, and `DocumentWorker` now accept protocol
@@ -465,6 +481,10 @@ parser, or answer data model was introduced.
   the composition roots for API and worker processes. Both use the same
   `TEXORYN_*` settings and independently construct the current SQLite and
   other concrete adapters.
+- `SystemStatusService` is constructed in the existing API composition root
+  using the same adapters as normal API operations. It runs bounded checks in
+  worker threads and emits sanitized result messages; it has no infrastructure
+  construction, SQLAlchemy, filesystem path, or network-client details.
 - `create_app` in `app/main.py` starts the API runtime inside FastAPI lifespan,
   publishes composed services on `app.state`, and always awaits runtime
   shutdown. `ApiRuntime.close()` closes its owned HTTP client and database.
@@ -518,9 +538,8 @@ parser, or answer data model was introduced.
 
 ## Recommendation
 
-The first DI refactor is complete. A9.3 (versioned configuration and
-`texoryn init`) is the next possible task, requiring separate approval. Keep
-SQLite, FTS5, local storage, Rust parsing, database-backed jobs, direct Python
-orchestration, API-only frontend, and optional OpenAI as defaults. Defer
-PostgreSQL, brokers, object storage, vectors, alternate parsers, and frontend
-frameworks until a concrete need and data/deployment plan exist.
+A9.1–A9.4 are complete. Keep SQLite, FTS5, local storage, Rust parsing,
+database-backed jobs, direct Python orchestration, API-only frontend, and
+optional OpenAI as the implemented stack. Defer PostgreSQL, brokers, object
+storage, vectors, alternate parsers, OCR recovery, and frontend frameworks
+until a concrete need and data/deployment plan exist.

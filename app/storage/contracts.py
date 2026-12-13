@@ -30,6 +30,8 @@ class PendingFileDeletion:
 class DocumentStorage(Protocol):
     """Store, resolve, and compensate private document-file operations."""
 
+    def check_available(self) -> bool: ...
+
     def store_pdf(
         self,
         source: BinaryIO,

@@ -24,6 +24,11 @@ from app.core.config_file import (
 
 Environment = Literal["development", "test", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+DatabaseProviderName = Literal["sqlite"]
+StorageProviderName = Literal["local"]
+ParserProviderName = Literal["rust"]
+SearchProviderName = Literal["sqlite_fts"]
+JobsProviderName = Literal["database"]
 LLMProviderName = Literal["openai"]
 
 
@@ -41,9 +46,12 @@ class Settings(BaseSettings):
     port: int = Field(default=8000, ge=1, le=65535)
     log_level: LogLevel = "INFO"
     data_dir: Path = Field(default_factory=lambda: Path.home() / ".local" / "share" / "texoryn")
+    database_provider: DatabaseProviderName = "sqlite"
     document_storage_dir: Path | None = None
+    storage_provider: StorageProviderName = "local"
     database_path: Path | None = None
     max_upload_size_bytes: int = Field(default=25 * 1024 * 1024, gt=0)
+    parser_provider: ParserProviderName = "rust"
     parser_executable: Path | None = None
     pdfium_dir: Path | None = None
     parser_timeout_seconds: int = Field(default=1860, ge=1, le=86400)
@@ -55,6 +63,8 @@ class Settings(BaseSettings):
     worker_poll_interval_seconds: float = Field(default=1.0, ge=0.1, le=60)
     worker_max_attempts: int = Field(default=3, ge=1, le=20)
     worker_lease_seconds: int | None = Field(default=None, ge=1, le=172800)
+    search_provider: SearchProviderName = "sqlite_fts"
+    jobs_provider: JobsProviderName = "database"
     rag_max_retrieval_pages: int = Field(default=5, ge=1, le=20)
     rag_max_context_chars: int = Field(default=12000, ge=2048, le=32000)
     rag_max_page_chars: int = Field(default=6000, ge=256, le=12000)

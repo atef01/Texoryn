@@ -30,6 +30,88 @@ class VersionResponse(BaseModel):
     data: VersionData
 
 
+HealthState = Literal["healthy", "unhealthy", "not_configured", "not_applicable"]
+
+
+class DependencyStatusData(BaseModel):
+    provider: str | None
+    configured: bool
+    status: HealthState
+    message: str
+
+
+class DependencyHealthData(BaseModel):
+    database: DependencyStatusData
+    storage: DependencyStatusData
+    parser: DependencyStatusData
+    search: DependencyStatusData
+    jobs: DependencyStatusData
+    llm: DependencyStatusData
+    text_layer: DependencyStatusData
+    ocr: DependencyStatusData
+
+
+class DependencyHealthResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    data: DependencyHealthData
+
+
+class ReadinessData(BaseModel):
+    ready: bool
+    dependencies: dict[Literal["database", "storage"], DependencyStatusData]
+
+
+class ReadinessResponse(BaseModel):
+    status: Literal["ready", "not_ready"]
+    data: ReadinessData
+
+
+class CapabilityState(BaseModel):
+    supported: bool
+    configured: bool
+    available: bool
+
+
+class CapabilitySet(BaseModel):
+    document_upload: CapabilityState
+    document_listing_and_retrieval: CapabilityState
+    document_deletion: CapabilityState
+    pdf_text_extraction: CapabilityState
+    background_document_processing: CapabilityState
+    full_text_search: CapabilityState
+    cited_rag_answers: CapabilityState
+    ocr: CapabilityState
+    semantic_search: CapabilityState
+    hybrid_search: CapabilityState
+    document_collections: CapabilityState
+    multi_user_authentication: CapabilityState
+
+
+class ProviderSelectionData(BaseModel):
+    provider: str | None
+    configured: bool
+
+
+class ProviderSelections(BaseModel):
+    database: ProviderSelectionData
+    storage: ProviderSelectionData
+    parser: ProviderSelectionData
+    search: ProviderSelectionData
+    jobs: ProviderSelectionData
+    llm: ProviderSelectionData
+
+
+class CapabilityDiscoveryData(BaseModel):
+    version: Literal[1] = 1
+    capabilities: CapabilitySet
+    providers: ProviderSelections
+
+
+class CapabilityDiscoveryResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    data: CapabilityDiscoveryData
+
+
 class DocumentMetadata(BaseModel):
     id: str
     original_filename: str

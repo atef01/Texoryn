@@ -10,6 +10,9 @@ Task A9.2 has since introduced typed contracts and dependency injection around
 those existing implementations only. No alternative provider has been added.
 Task A9.3 has added versioned YAML configuration and the `texoryn init` CLI;
 it exposes only those existing adapters.
+Task A9.4 has added readiness, sanitized dependency health, and versioned
+capability discovery without changing the existing liveness or business API
+contracts.
 
 ## Task A9.1: provider architecture audit and design
 
@@ -89,6 +92,39 @@ application behavior rather than misleading provider selections. Config
 migrations are not implemented; unknown versions fail explicitly. See
 `docs/provider-architecture.md` and `docs/configuration.md`.
 
+## Task A9.4: health checks and capability discovery
+
+Status: implemented. No provider, database schema, worker registry, network
+health call, or existing business endpoint contract was added or changed.
+
+Completed:
+
+- Preserved `/health` as dependency-independent liveness; added
+  `/health/ready` for required database/storage checks and
+  `/health/dependencies` for read-only component probes.
+- Added `/api/v1/capabilities`, schema version 1, with explicit supported,
+  configured, and locally available fields and provider IDs from validated
+  settings.
+- Added bounded probes for SQLite connectivity, local storage accessibility,
+  Rust executable/PDFium assets, SQLite FTS5, and job-table availability.
+  OpenAI is checked only for local selection/credential configuration; no
+  network request is made.
+- Kept text-layer extraction and OCR health distinct. OCR remains disabled,
+  unsupported, and unavailable; known blockers are PNG encoding failure,
+  missing bundled French trained data, and `auto` requiring Arabic, French,
+  and English data.
+- Does not claim that a worker is running; queue health indicates schema
+  availability only. Readiness does not depend on optional OpenAI or the
+  parser, which is not needed to serve basic API operations.
+- Added adapter contract probes, service and endpoint tests for failures,
+  bounded timeouts, redaction, deterministic capabilities, read-only
+  behavior, and no outbound network requests.
+- No migrations or dependencies were added. The existing API and worker
+  composition roots remain the resource owners.
+
+See `docs/health-and-capabilities.md` for endpoint contracts, probe semantics,
+and availability definitions.
+
 ## Phase 0: repository setup
 
 Status: complete.
@@ -131,13 +167,19 @@ Completed:
 - Strict JSONL validation for exact fields and types, UTF-8/JSON validity, 1-based contiguous pages, consistent page count and record count, normalization, and text-layer/OCR consistency.
 - Fake-executable tests that do not need PDFium, Tesseract, network access, or external services.
 
-Still required in this phase:
+Health and capability statuses were added in A9.4; `/health` remains
+liveness-only. See `docs/health-and-capabilities.md`.
 
-- Add independent text-layer and OCR health statuses/probes; `/health` is currently a liveness endpoint only.
+Remaining deployment gates:
+
 - Establish and verify the external parser artifact identity and digest for deployable environments.
 - Add deployment packaging only after the parser/PDFium artifact and licensing gates are resolved.
 
-The adapter contract is tested using fake executables, not a real parser/PDFium runtime. The user-facing process route and worker are implemented, but actual runtime/artifact verification remains a deployment gate. Text-layer and OCR health are not conflated: OCR is disabled and no OCR health claim is made.
+The adapter contract is tested using fake executables, not a real parser/PDFium
+runtime. The user-facing process route and worker are implemented, but actual
+runtime/artifact verification remains a deployment gate. Text-layer and OCR
+health are separate: the health endpoint reports text-layer asset availability
+and reports OCR as not applicable because the application keeps it disabled.
 
 ## Future OCR recovery work
 
@@ -276,11 +318,11 @@ Objectives:
 
 ## Next implementation approval point
 
-Tasks A9.1–A9.3 are complete. The next recommended separately approved task is
-A9.4, health and capability discovery, preserving independent text-layer and
-OCR status. PostgreSQL, alternate search/storage, brokers, embeddings/vector
-search, OCR recovery, Docker deployment, and frontends remain separately
-scoped tasks. Keep the Rust parser as Texoryn's default PDF extraction
-provider. OCR recovery must verify PNG rendering on the approved runtime and
-resolve French data availability; `auto` requires Arabic, French, and English
-models. It must not be enabled by the existing text-layer worker.
+Tasks A9.1–A9.4 are complete. The next milestone requires separate approval;
+candidate work must not be inferred from capability reporting. PostgreSQL,
+alternate search/storage, brokers, embeddings/vector search, OCR recovery,
+Docker deployment, and frontends remain separately scoped tasks. Keep the
+Rust parser as Texoryn's default PDF extraction provider. OCR recovery must
+verify PNG rendering on the approved runtime and resolve French data
+availability; `auto` requires Arabic, French, and English models. It must not
+be enabled by the existing text-layer worker.

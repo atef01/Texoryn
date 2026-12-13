@@ -18,6 +18,7 @@ from app.persistence.contracts import DatabaseProvider
 from app.retrieval.service import AnswerService
 from app.search.service import SearchService
 from app.services.documents import DocumentWorkflow
+from app.services.health import SystemStatusService
 from app.storage.documents import DocumentService
 from app.storage.files import LocalFileStorage
 
@@ -33,6 +34,7 @@ class ApiRuntime:
     search_service: SearchService
     document_workflow: DocumentWorkflow
     answer_service: AnswerService
+    system_status: SystemStatusService
     provider_client: httpx.AsyncClient | None
 
     async def close(self) -> None:
@@ -80,6 +82,7 @@ async def create_api_runtime(
         processing_queue = ProcessingQueue(sessions)
         search_service = SearchService(sessions)
         storage = LocalFileStorage(settings.document_storage_dir)
+        parser = RustParserAdapter(settings)
         document_workflow = DocumentWorkflow(document_repository, storage)
 
         resolved_provider = llm_provider
@@ -108,6 +111,14 @@ async def create_api_runtime(
             max_page_chars=settings.rag_max_page_chars,
             max_output_tokens=settings.llm_max_output_tokens,
         )
+        system_status = SystemStatusService(
+            settings,
+            database=database,
+            storage=storage,
+            parser=parser,
+            search=search_service,
+            jobs=processing_queue,
+        )
         return ApiRuntime(
             database=database,
             engine=engine,
@@ -116,6 +127,7 @@ async def create_api_runtime(
             search_service=search_service,
             document_workflow=document_workflow,
             answer_service=answer_service,
+            system_status=system_status,
             provider_client=provider_client,
         )
     except BaseException:

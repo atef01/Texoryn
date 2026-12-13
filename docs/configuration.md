@@ -106,8 +106,11 @@ All current runtime settings can be written to YAML:
 | `app.log_level` | `TEXORYN_LOG_LEVEL` | `INFO` |
 | `app.data_dir` | `TEXORYN_DATA_DIR` | `~/.local/share/texoryn` |
 | `app.max_upload_size_bytes` | `TEXORYN_MAX_UPLOAD_SIZE_BYTES` | `26214400` |
+| `database.provider` | `TEXORYN_DATABASE_PROVIDER` | `sqlite` |
 | `database.path` | `TEXORYN_DATABASE_PATH` | `<data_dir>/texoryn.sqlite3` |
+| `storage.provider` | `TEXORYN_STORAGE_PROVIDER` | `local` |
 | `storage.directory` | `TEXORYN_DOCUMENT_STORAGE_DIR` | `<data_dir>/documents` |
+| `parser.provider` | `TEXORYN_PARSER_PROVIDER` | `rust` |
 | `parser.executable` | `TEXORYN_PARSER_EXECUTABLE` | unset |
 | `parser.pdfium_dir` | `TEXORYN_PDFIUM_DIR` | unset |
 | `parser.timeout_seconds` | `TEXORYN_PARSER_TIMEOUT_SECONDS` | `1860` |
@@ -115,6 +118,8 @@ All current runtime settings can be written to YAML:
 | `jobs.poll_interval_seconds` | `TEXORYN_WORKER_POLL_INTERVAL_SECONDS` | `1.0` |
 | `jobs.max_attempts` | `TEXORYN_WORKER_MAX_ATTEMPTS` | `3` |
 | `jobs.lease_seconds` | `TEXORYN_WORKER_LEASE_SECONDS` | parser timeout + `60` |
+| `search.provider` | `TEXORYN_SEARCH_PROVIDER` | `sqlite_fts` |
+| `jobs.provider` | `TEXORYN_JOBS_PROVIDER` | `database` |
 | `rag.max_retrieval_pages` | `TEXORYN_RAG_MAX_RETRIEVAL_PAGES` | `5` |
 | `rag.max_context_chars` | `TEXORYN_RAG_MAX_CONTEXT_CHARS` | `12000` |
 | `rag.max_page_chars` | `TEXORYN_RAG_MAX_PAGE_CHARS` | `6000` |
@@ -127,6 +132,12 @@ All current runtime settings can be written to YAML:
 continue to override YAML so existing deployments remain compatible. The
 environment-only `TEXORYN_CONFIG` variable chooses the configuration file and
 is not an application setting.
+
+The validated `database.provider`, `storage.provider`, `parser.provider`,
+`search.provider`, `jobs.provider`, and `llm.provider` values are also exposed
+by `/api/v1/capabilities`. The first five remain fixed to the supported
+implementations listed above; environment overrides cannot select an
+unsupported provider.
 
 ## Secrets and generated files
 
@@ -196,3 +207,7 @@ alternative parsers, object storage, other search engines, brokers, vector
 databases, embeddings, other LLMs, frontend integrations, and orchestration
 frameworks remain unsupported. Configuration does not migrate data or enable
 OCR; the worker continues to invoke the Rust parser with OCR disabled.
+
+Health and capability endpoint semantics, including the distinction between
+configuration and runtime availability, are documented in
+[`health-and-capabilities.md`](health-and-capabilities.md).

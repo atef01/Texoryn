@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.ingestion.contracts import (
@@ -31,6 +31,15 @@ class ProcessingQueue(ProcessingJobProvider):
 
     def __init__(self, sessions: sessionmaker[Session]) -> None:
         self._sessions = sessions
+
+    def check_available(self) -> bool:
+        """Check queue schema availability without reading or changing job records."""
+        try:
+            with self._sessions() as session:
+                session.execute(select(ProcessingJob.id).limit(0))
+        except SQLAlchemyError:
+            return False
+        return True
 
     def enqueue(self, document_id: str, *, max_attempts: int) -> JobSnapshot:
         identifier = _validate_document_id(document_id)

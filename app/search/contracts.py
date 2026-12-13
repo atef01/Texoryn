@@ -43,6 +43,8 @@ class SearchPage:
 class SearchProvider(Protocol):
     """Search completed-document pages with bounded filtering and pagination."""
 
+    def check_available(self) -> bool: ...
+
     def search(
         self,
         query: str,

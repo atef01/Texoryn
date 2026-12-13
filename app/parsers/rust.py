@@ -65,6 +65,15 @@ class RustParserAdapter(ParserProvider):
         self.settings = settings
         self.language = language
 
+    def check_available(self) -> bool:
+        """Check local executable and PDFium assets without launching the parser."""
+        try:
+            self._resolve_executable()
+            self._resolve_pdfium_dir()
+        except ParserExecutionError:
+            return False
+        return True
+
     async def parse(self, pdf_path: str | Path) -> ParserResult:
         executable = self._resolve_executable()
         pdfium_dir = self._resolve_pdfium_dir()

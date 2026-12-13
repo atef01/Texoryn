@@ -57,6 +57,11 @@ database:
     assert settings.data_dir == tmp_path / "data"
     assert settings.database_path == tmp_path / "data" / "texoryn.sqlite3"
     assert settings.document_storage_dir == tmp_path / "data" / "documents"
+    assert settings.database_provider == "sqlite"
+    assert settings.storage_provider == "local"
+    assert settings.parser_provider == "rust"
+    assert settings.search_provider == "sqlite_fts"
+    assert settings.jobs_provider == "database"
     assert settings.llm_provider is None
     assert settings.llm_model == "gpt-4o-mini"
 

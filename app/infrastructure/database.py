@@ -27,6 +27,18 @@ class SQLiteDatabase(DatabaseProvider):
         with self.engine.connect() as connection:
             connection.exec_driver_sql("SELECT 1")
 
+    def check_application_schema(self) -> bool:
+        required_tables = {"documents", "document_pages", "processing_jobs"}
+        with self.engine.connect() as connection:
+            found = set(
+                connection.exec_driver_sql(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type = 'table' AND name IN "
+                    "('documents', 'document_pages', 'processing_jobs')"
+                ).scalars()
+            )
+        return required_tables <= found
+
     def verify_processing_schema(self) -> None:
         verify_processing_schema(self.engine)
 

@@ -39,6 +39,7 @@ def create_app(
             app.state.search_service = runtime.search_service
             app.state.document_workflow = runtime.document_workflow
             app.state.answer_service = runtime.answer_service
+            app.state.system_status = runtime.system_status
             yield
         finally:
             await runtime.close()

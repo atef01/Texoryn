@@ -41,6 +41,41 @@ class LocalFileStorage(DocumentStorage):
             raise ValueError("storage root must be absolute")
         self._root = root
 
+    def check_available(self) -> bool:
+        """Check storage accessibility without creating files or changing permissions."""
+        try:
+            root_info = os.lstat(self._root)
+        except FileNotFoundError:
+            parent = self._root.parent
+            while not parent.exists():
+                parent = parent.parent
+            try:
+                parent_info = parent.stat()
+            except OSError:
+                return False
+            return stat.S_ISDIR(parent_info.st_mode) and os.access(
+                parent,
+                os.R_OK | os.W_OK | os.X_OK,
+            )
+        except OSError:
+            return False
+        if not stat.S_ISDIR(root_info.st_mode):
+            return False
+        try:
+            root_fd = os.open(
+                self._root,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+            )
+        except OSError:
+            return False
+        try:
+            return stat.S_ISDIR(os.fstat(root_fd).st_mode) and os.access(
+                self._root,
+                os.R_OK | os.W_OK | os.X_OK,
+            )
+        finally:
+            os.close(root_fd)
+
     def store_pdf(
         self,
         source: BinaryIO,
