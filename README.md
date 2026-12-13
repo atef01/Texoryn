@@ -1,6 +1,6 @@
 # Texoryn
 
-Texoryn is a planned self-hosted, local-first PDF intelligence and retrieval-augmented generation (RAG) platform. This repository contains the Python API, Rust parser adapter, SQLite persistence, secure local PDF upload, and a durable document-processing workflow. Search, embeddings, and RAG are not implemented.
+Texoryn is a self-hosted, local-first PDF intelligence and retrieval-augmented generation (RAG) platform. This repository contains the Python API, Rust parser adapter, SQLite persistence, secure local PDF upload, durable document processing, and page-level full-text search. Embeddings and RAG are not implemented.
 
 ## Current status
 
@@ -14,16 +14,17 @@ Implemented:
 - Async Rust parser adapter with explicit executable/PDFium configuration, subprocess timeout handling, bounded output, and strict JSONL validation.
 - SQLite document/page models, explicit SQLAlchemy transaction services, and Alembic migrations.
 - Durable SQLite processing jobs, an independent polling worker with leases and bounded attempts, and atomic page persistence.
+- SQLite FTS5 search over completed document pages, with safe snippets and bounded pagination.
 - Settings, API, and parser-contract tests.
 
-Not implemented: OCR, search, embeddings, RAG, authentication, and a frontend. The worker invokes the existing Rust parser with `--ocr never`; OCR is not implemented.
+Not implemented: OCR, embeddings, RAG, authentication, and a frontend. The worker invokes the existing Rust parser with `--ocr never`; OCR is not implemented.
 
 ## Architecture decisions
 
 - **API:** FastAPI was selected in the original project architecture and retained. The API layer owns HTTP routes and response schemas; services produce system information; `app/core/config.py` owns configuration; `app/infrastructure/` owns operational integrations such as logging.
 - **Configuration:** Pydantic Settings reads `TEXORYN_*` environment variables and validates values at startup. No `.env` file is loaded implicitly.
 - **Logging:** The application uses Python's standard logging library with JSON-formatted records; no separate logging service or library is required.
-- **Database:** SQLite with SQLAlchemy 2.x is the initial local-first store. Existing architecture notes proposed PostgreSQL for a later search/RAG direction but established no immediate concurrency or deployment requirement. Alembic owns schema changes; application startup never creates tables. PostgreSQL-specific infrastructure is deferred until a demonstrated requirement.
+- **Database:** SQLite with SQLAlchemy 2.x is the initial local-first store, including the existing FTS5 page index. Alembic owns schema changes; application startup never creates tables. PostgreSQL-specific infrastructure is deferred until a demonstrated requirement.
 - **Persistence boundary:** `app/storage/` stores document metadata, extracted page text, and private PDF files. `app/services/documents.py` coordinates database operations with compensating filesystem actions; uploaded bytes are never stored under their client filename.
 - **Environment separation:** Interactive API docs are available in development and disabled in production. Production requires explicit parser and PDFium paths. The current endpoints do not invoke the parser.
 - **Parser boundary:** The Rust parser remains an external dependency and Texoryn's default PDF extraction provider. Python owns subprocess execution, timeout/cleanup, JSONL validation, and typed result normalization. The adapter requires explicitly configured runtime paths and never downloads or silently discovers a parser or PDFium library.
@@ -137,6 +138,44 @@ The worker obtains the generated storage key from the database, verifies the fil
 
 Jobs use a single row per document with queued/processing/completed/failed status, an attempt count, and a worker lease. On worker crash, an expired lease is requeued while attempts remain; at the limit the job and document fail with `worker_interrupted`. Ordinary parser failures are marked failed and require an explicit API retry; there is no automatic parser-error retry loop. `SIGINT`/`SIGTERM` stops polling and allows the current bounded parser invocation to finish. Abrupt termination is recovered after lease expiry. Run `alembic upgrade head` before starting either the API or worker; startup never creates tables or migrates automatically.
 
+## Full-text search
+
+`GET /api/v1/search?q=...&page=1&page_size=20&document_id=...` searches the existing SQLite FTS5 external-content index. It returns page-level matches only for documents whose current status is `completed`; uploaded, queued, processing, and failed documents are excluded. A valid but unknown `document_id` produces an empty result set. Query length is limited to 256 characters, `page` is 1–1,000,000, and `page_size` is 1–100.
+
+Supported syntax: Unicode letter/number/underscore terms, quoted phrases, implicit AND between adjacent terms, explicit `AND`/`OR`, and a trailing `*` for term-prefix matching. Operators are case-insensitive; parentheses, `NOT`, `NEAR`, and arbitrary FTS5 syntax are not supported. Malformed queries return a structured 422 error rather than being rewritten. SQL values are bound parameters.
+
+Results are ordered by SQLite FTS5 `bm25()` ascending (lower is a better relative match, not a probability), then document ID and page number for stable ties. Pagination is performed in SQL and the total count uses the same query and lifecycle filters. FTS5 `snippet()` output is bounded and returned with only fixed `<mark>` tags; document text outside those tags is HTML-escaped. Clients must not treat arbitrary document text as markup. Deep `OFFSET` pagination can become slower as the result set grows; this local SQLite implementation is not tuned for large-scale search.
+
+Example:
+
+```text
+GET /api/v1/search?q=%22annual%20report%22%20AND%20revenue&page=1&page_size=20
+```
+
+```json
+{
+  "status": "ok",
+  "data": {
+    "query": "\"annual report\" AND revenue",
+    "total": 1,
+    "page": 1,
+    "page_size": 20,
+    "results": [{
+      "document_id": "0123456789abcdef0123456789abcdef",
+      "original_filename": "report.pdf",
+      "page_number": 4,
+      "snippet": "...annual <mark>report</mark> and revenue...",
+      "relevance_score": -0.000001,
+      "language": "en",
+      "extractor": "text_layer",
+      "document_created_at": "2026-01-15T10:00:00Z"
+    }]
+  }
+}
+```
+
+The FTS5 index is maintained transactionally by the existing page insert/update/delete triggers, including cascading document deletion and atomic page replacement. A transaction rollback also rolls back trigger updates. No new index or migration is introduced for A7. For manual repair, back up the SQLite database first, then execute `INSERT INTO document_pages_fts(document_pages_fts) VALUES('rebuild');`; check external-content consistency with `INSERT INTO document_pages_fts(document_pages_fts, rank) VALUES('integrity-check', 1);`. These are operator maintenance actions, not application-startup behavior.
+
 ## Private file storage and consistency
 
 The configured storage root is created as a private directory (`0700`); files are created with `0600` permissions and generated UUID-hex storage keys. The original filename is metadata only and cannot select a storage path. Uploads are hashed and written in bounded chunks to an exclusive temporary file, flushed, and atomically published without replacing an existing key. No database row is created if storage finalization fails.
@@ -147,15 +186,15 @@ After publication, Texoryn inserts the document row in its own SQLite transactio
 
 - `documents` stores a UUID identifier, original display filename, generated opaque 32-character `storage_key`, content type, size, SHA-256, status, language/extractor metadata, page count, UTC timestamps, and an optional safe error code. SHA-256 is not unique: without users or ownership, identical content may create separate document records.
 - `document_pages` stores each 1-based page's raw and normalized text, language, extractor, and creation time. `(document_id, page_number)` is unique; the foreign key cascades on document deletion. Empty page text is preserved.
-- An FTS5 external-content index tracks page text and normalized text through database triggers. No search query/service or HTTP endpoint is implemented; the index is storage groundwork only.
+- An FTS5 external-content index tracks page text and normalized text through database triggers; the dedicated search service filters to completed documents and returns page-level results.
 - Status values are `uploaded`, `queued`, `processing`, `completed`, and `failed`. Valid operations are `uploaded -> queued|processing|failed`, `queued -> processing|failed`, `processing -> queued|failed`, and `completed|failed -> queued`. Only the atomic page-save operation can mark a processing document completed. Failed records store a constrained error code, not exception messages or paths.
 - Persistence services own one transaction per operation. Page replacement deletes old rows, inserts the full new page set, updates metadata, and marks the document completed in the same transaction. A failure rolls back the replacement and leaves the document non-completed.
 - The database stores a generated `storage_key`, not an absolute path; the filesystem service resolves keys beneath the configured private root. There is no authentication or ownership model yet, so the application must not be exposed as a multi-user service.
-- Document/status and document/page indexes support metadata and page lookup. SQLite must include FTS5 support for migrations; the migration creates the text index and keeps it synchronized, but query behavior remains deferred to the search phase.
+- Document/status and document/page indexes support metadata and page lookup. SQLite must include FTS5 support for migrations and runtime queries. Search pagination uses `LIMIT`/`OFFSET`; large/deep searches and concurrent writes have not been benchmarked.
 
 ## Current limitations
 
-- No OCR, search, embeddings, LLM/RAG, authorization, or user interface.
+- No OCR, embeddings, LLM/RAG, authorization, or user interface.
 - PDF validation is limited to extension, media type, non-empty content, and a basic signature check; it is not structural validation or malware scanning.
 - Database schema changes require explicit Alembic migrations. SQLite is the current single-instance local-first choice; multi-process/high-concurrency deployment and database backup/restore procedures remain unvalidated.
 - The worker is a local single-host design, not a distributed queue. SQLite write contention, multi-host operation, and production throughput have not been benchmarked.

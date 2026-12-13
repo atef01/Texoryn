@@ -87,6 +87,30 @@ class ProcessingJobResponse(BaseModel):
     data: ProcessingJobMetadata
 
 
+class SearchResultMetadata(BaseModel):
+    document_id: str
+    original_filename: str
+    page_number: int
+    snippet: str
+    relevance_score: float
+    language: str
+    extractor: str
+    document_created_at: datetime
+
+
+class SearchData(BaseModel):
+    query: str
+    total: int
+    page: int
+    page_size: int
+    results: list[SearchResultMetadata]
+
+
+class SearchResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    data: SearchData
+
+
 class ErrorDetail(BaseModel):
     code: str
     message: str

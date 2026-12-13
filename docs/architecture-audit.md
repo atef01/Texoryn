@@ -232,7 +232,7 @@ Persistence services use a separate SQLAlchemy session and transaction for each 
 
 `TEXORYN_DATABASE_PATH` configures the absolute SQLite file; by default it is `<TEXORYN_DATA_DIR>/texoryn.sqlite3`. FastAPI lifespan opens/checks the database connection and disposes the engine at shutdown. Startup does **not** create tables or apply migrations. Operators must run `alembic upgrade head` explicitly. Alembic upgrade/downgrade is tested against isolated SQLite files.
 
-Indexes support document status/list lookup and page lookup by document/page number and language. An FTS5 external-content index tracks `text` and `text_norm` through insert/update/delete triggers, including cascading document deletion. It is an index only: no search query service or API exists. SQLite builds used for migrations must include FTS5.
+Indexes support document status/list lookup and page lookup by document/page number and language. An FTS5 external-content index tracks `text` and `text_norm` through insert/update/delete triggers, including cascading document deletion. At the A4 checkpoint it had no query service or API; Task A7 below now consumes this index without duplicating it or requiring a migration. SQLite builds used for migrations and runtime search must include FTS5.
 
 ### Remaining limitations
 
@@ -286,7 +286,45 @@ The filesystem and database are not one atomic transaction. A crash after file p
 
 ### Remaining limitations
 
-- No automatic retry for ordinary parser failures, job cancellation endpoint, OCR, parser health/readiness probe, ownership/authentication, page-content API, search, or RAG.
+- No automatic retry for ordinary parser failures, job cancellation endpoint, OCR, parser health/readiness probe, ownership/authentication, page-content API, or RAG.
 - A crashed worker is only recovered on a subsequent worker poll; if no worker restarts, jobs remain leased until one does.
 - A worker paused longer than its lease may be recovered and reclaimed while its parser process is still alive. The lease is deliberately longer than the configured parser deadline, but extreme host suspension is not fenced at the parser OS-process level.
 - File deletion and the database job cascade are not one atomic transaction. API deletion is rejected for queued/processing documents, but filesystem/database crash windows from A5 remain.
+
+## Task A7 update: SQLite full-text search
+
+**Status:** Implemented using the A4 `document_pages_fts` external-content table; no new FTS index or schema migration was added.
+
+### Search contract
+
+- `GET /api/v1/search` requires `q` and supports `page` (1–1,000,000, default 1), `page_size` (1–100, default 20), and optional UUID `document_id`.
+- Results identify the source document and 1-based page, with original filename, language, extractor, document creation timestamp, escaped snippet, and `relevance_score`. Storage keys, filesystem paths, full page text, and raw SQLite errors are not returned.
+- Only `completed` documents are searchable. Uploaded, queued, processing, and failed documents are excluded; a valid UUID for a missing document yields an empty result.
+- Accepted syntax is Unicode letter/number/underscore terms, quoted phrases, implicit AND between adjacent terms, explicit case-insensitive `AND`/`OR`, and a trailing `*` prefix. `NOT`, `NEAR`, parentheses, arbitrary FTS5 operators, punctuation-based expressions, empty phrases, malformed expressions, and queries over 256 characters are rejected with structured validation errors.
+- The service compiles only supported syntax into a parameterized FTS5 expression. The raw query is never interpolated into SQL. Count and result queries share the same FTS expression, optional document filter, and completed-status predicate.
+
+### Ranking, snippets, and index maintenance
+
+Results use SQLite FTS5 `bm25()` with stable secondary ordering by document ID and page number. Scores are relative relevance values (lower sorts first), not confidence or probability. SQL `LIMIT`/`OFFSET` pagination avoids loading all matches into Python, but deep offsets and large indexes may be slow on SQLite.
+
+`snippet()` output is bounded; a per-request marker brackets matches, only fixed `<mark>` elements are emitted, and every document-text segment is HTML-escaped. Clients should render only this documented markup contract and must not treat raw document text as HTML.
+
+The existing page triggers maintain FTS rows for inserts, updates, deletes, cascading document deletion, and atomic replacement. Trigger changes are transactional, so failed persistence rolls back the index alongside page records. No rebuild runs at startup. After backing up the database, operators may rebuild with:
+
+```sql
+INSERT INTO document_pages_fts(document_pages_fts) VALUES('rebuild');
+```
+
+An external-content consistency check is:
+
+```sql
+INSERT INTO document_pages_fts(document_pages_fts, rank) VALUES('integrity-check', 1);
+```
+
+These are manual SQLite maintenance commands; the application does not silently rebuild or repair the index. Search testing uses temporary migrated SQLite databases and does not require the Rust parser, PDFium, OCR, or network access.
+
+### Remaining limitations
+
+- SQLite FTS5 is local and single-instance oriented. Search performance, deep pagination, concurrent readers/writers, and large document collections have not been benchmarked.
+- Failed or in-progress reprocessing documents are not searchable because filtering follows current document status, even if an earlier page set remains stored after a failed atomic replacement.
+- This is lexical full-text search only; embeddings, semantic retrieval, RAG, authentication, and ownership filtering remain out of scope.

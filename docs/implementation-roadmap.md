@@ -2,7 +2,7 @@
 
 ## Current implementation status
 
-Phase 0 repository setup is complete. Tasks A2 and A3 established the FastAPI foundation and Rust parser adapter. Task A4 added SQLite document/page persistence and Alembic migrations. Task A5 added PDF upload and private storage. Task A6 added a durable SQLite processing queue, a separate worker process, Rust parser execution, and atomic page persistence. OCR, retrieval, RAG, and the user interface remain unimplemented.
+Phase 0 repository setup is complete. Tasks A2 and A3 established the FastAPI foundation and Rust parser adapter. Task A4 added SQLite document/page persistence and Alembic migrations. Task A5 added PDF upload and private storage. Task A6 added a durable SQLite processing queue, a separate worker process, Rust parser execution, and atomic page persistence. Task A7 added SQLite FTS5 page-level search. OCR, embeddings, retrieval, RAG, and the user interface remain unimplemented.
 
 ## Phase 0: repository setup
 
@@ -74,14 +74,14 @@ Until resolved:
 
 ## Phase 2: database foundation and document intake
 
-Status: database schema, migrations, transaction services, upload API, private storage, durable processing jobs, and local Rust-parser worker implemented.
+Status: database schema, migrations, transaction services, upload API, private storage, durable processing jobs, local Rust-parser worker, and SQLite full-text search implemented.
 
 Completed:
 
 - Selected local-first SQLite with SQLAlchemy 2.x; PostgreSQL-specific infrastructure is deferred because no immediate requirement is established.
 - Added Alembic migrations for documents and extracted pages.
 - Added document lifecycle, safe error codes, page-level persistence, explicit status transitions, pagination, atomic page replacement, and cascading deletion.
-- Added an FTS5 page-text index maintained transactionally by SQLite triggers; search queries and APIs remain out of scope.
+- Added an FTS5 page-text index maintained transactionally by SQLite triggers. Query behavior was out of scope at A4 and is delivered in Task A7 below.
 - Added migration upgrade/downgrade and isolated-database tests.
 - Application startup opens and disposes the database connection but does not create schema objects or apply migrations.
 - Added multipart PDF upload with bounded byte counting, basic signature/media-type/extension validation, SHA-256 calculation, and `UPLOADED` metadata.
@@ -105,6 +105,25 @@ Acceptance criteria:
 - Reprocessing is reproducible and explicitly tracked.
 - Deleting a document removes persisted page data.
 - Parser or worker failures leave actionable status and safe error codes.
+
+## Task A7: full-text search
+
+Status: implemented with the existing A4 FTS5 index; no duplicate index or migration was needed.
+
+Completed:
+
+- Added a search service and `GET /api/v1/search` with required query, bounded page/page-size pagination, optional UUID document filter, result count, page-level source references, and document metadata.
+- Restricted results to documents currently marked `completed`; uploaded, queued, processing, and failed documents are excluded.
+- Added a strict query compiler for Unicode terms, quoted phrases, implicit/explicit `AND`, `OR`, and trailing-`*` prefix matching. Malformed, unsupported, or overlong expressions receive structured validation errors; query values stay bound parameters.
+- Used FTS5 `bm25()` for relative ranking with deterministic document/page tie-breakers. Snippets are bounded and escape document text while adding only fixed `<mark>` tags.
+- Verified insert/update/delete/cascade, atomic replacement, and transaction rollback consistency against the existing external-content FTS5 triggers.
+- Documented manual index rebuild and integrity-check SQL, SQLite pagination limitations, and the lexical-search-only scope.
+
+Limitations:
+
+- Search is lexical only; it does not provide semantic matching, embeddings, RAG, full page-content responses, authentication, or ownership filtering.
+- SQLite FTS5 deep-offset performance and concurrent workload limits are not benchmarked. Search is intended for the existing local-first SQLite deployment.
+- Failed or in-progress reprocessing documents remain excluded based on current status, even when an earlier page set is retained after a failed atomic replacement.
 
 ## Phase 3: chunking and embeddings
 
@@ -167,4 +186,4 @@ Objectives:
 
 ## Next implementation approval point
 
-The A6 text-layer ingestion scope is implemented. The next task should be separately approved and should choose among deployment artifact/runtime verification, independent health probes, or OCR recovery. Keep the Rust parser as Texoryn's default PDF extraction provider. OCR recovery must verify PNG rendering on the approved runtime and resolve French data availability; `auto` requires Arabic, French, and English models. It must not be enabled by this text-layer worker.
+The A7 full-text search scope is implemented. The next task should be separately approved and should choose among deployment artifact/runtime verification, independent health probes, OCR recovery, or Phase 3 chunking and embeddings. Keep the Rust parser as Texoryn's default PDF extraction provider. OCR recovery must verify PNG rendering on the approved runtime and resolve French data availability; `auto` requires Arabic, French, and English models. It must not be enabled by this text-layer worker.
