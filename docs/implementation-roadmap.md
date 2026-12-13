@@ -2,7 +2,7 @@
 
 ## Current implementation status
 
-Phase 0 repository setup is complete. Tasks A2 and A3 established the FastAPI foundation and Rust parser adapter. Task A4 added SQLite document/page persistence and Alembic migrations. Task A5 added PDF upload and private storage. Task A6 added a durable SQLite processing queue, a separate worker process, Rust parser execution, and atomic page persistence. Task A7 added SQLite FTS5 page-level search. OCR, embeddings, retrieval, RAG, and the user interface remain unimplemented.
+Phase 0 repository setup is complete. Tasks A2 and A3 established the FastAPI foundation and Rust parser adapter. Task A4 added SQLite document/page persistence and Alembic migrations. Task A5 added PDF upload and private storage. Task A6 added a durable SQLite processing queue, a separate worker process, Rust parser execution, and atomic page persistence. Task A7 added SQLite FTS5 page-level search. Task A8 added stateless lexical RAG answers with validated page citations and an explicitly configured OpenAI provider. OCR, embeddings, semantic retrieval, authentication, conversation history, and the user interface remain unimplemented.
 
 ## Phase 0: repository setup
 
@@ -121,7 +121,7 @@ Completed:
 
 Limitations:
 
-- Search is lexical only; it does not provide semantic matching, embeddings, RAG, full page-content responses, authentication, or ownership filtering.
+- Search itself is lexical only; it does not provide semantic matching, embeddings, full page-content responses, authentication, or ownership filtering. Cited answers are added separately in Task A8 below.
 - SQLite FTS5 deep-offset performance and concurrent workload limits are not benchmarked. Search is intended for the existing local-first SQLite deployment.
 - Failed or in-progress reprocessing documents remain excluded based on current status, even when an earlier page set is retained after a failed atomic replacement.
 
@@ -143,20 +143,26 @@ Acceptance criteria:
 
 ## Phase 4: retrieval and grounded RAG
 
-Objectives:
+Status: Task A8 implemented as stateless, lexical FTS5 retrieval with cited answers. It does not depend on Phase 3 embeddings.
 
-- Add retrieval engine and provider-independent LLM interface.
-- Add Ollama as the local default.
-- Add grounded answer prompts and citation validation.
-- Persist conversations and messages.
-- Validate every citation against document and page records.
+Completed:
 
-Acceptance criteria:
+- Reused A7's completed-document FTS5 service and BM25 ordering; no second index, embeddings, or vector database was introduced.
+- Added a typed answer service, deterministic context builder, provider protocol, strict output validation, and `POST /api/v1/answers`.
+- Added an opt-in OpenAI Chat Completions provider using strict JSON Schema output. The app starts without credentials and never infers a provider from a key alone.
+- Bounded retrieved page count, individual page text, total serialized context, question length, output tokens, response body size, and request time.
+- Mapped model-returned source IDs only to current retrieved pages; claims without valid citations are removed, and citation metadata comes from stored records.
+- Added fake-provider unit, API, timeout/rate-limit, citation-validation, and upload-to-worker-to-answer end-to-end tests.
+- Documented that the question and retrieved page text are transmitted to the explicitly configured provider. No conversation or answer persistence was added.
 
-- Answers only use retrieved evidence.
-- Citation page numbers exist in the source document.
-- Unsupported answers are explicitly identified.
-- Conversations persist across restarts.
+Limitations:
+
+- Retrieval is lexical FTS5, not semantic search; a relevant passage without overlapping terms may be missed.
+- Citation membership is verified, but semantic entailment is not. A valid source ID does not prove a claim is supported by that page.
+- There is no authentication or ownership isolation. The endpoint must not be treated as user-private in a shared deployment.
+- The initial provider is OpenAI only and is disabled by default; generation requires explicit provider selection, credentials, and network access. Provider privacy/retention is outside Texoryn's control.
+- Answers are stateless; questions, prompts, and answers are not persisted.
+- Prompt-injection instructions in PDFs are treated as untrusted text and the model has no tools, but prompt controls cannot guarantee model behavior.
 
 ## Phase 5: frontend and deployment
 
@@ -180,10 +186,9 @@ Objectives:
 
 - Add PyMuPDF provider only after the core adapter is stable.
 - Consider Docling and Marker as optional providers.
-- Add OpenAI and Anthropic only when explicitly configured.
 - Add LangGraph only if a concrete workflow requirement exists.
 - Add end-to-end tests, security checks, license review, release packaging, and backup tests.
 
 ## Next implementation approval point
 
-The A7 full-text search scope is implemented. The next task should be separately approved and should choose among deployment artifact/runtime verification, independent health probes, OCR recovery, or Phase 3 chunking and embeddings. Keep the Rust parser as Texoryn's default PDF extraction provider. OCR recovery must verify PNG rendering on the approved runtime and resolve French data availability; `auto` requires Arabic, French, and English models. It must not be enabled by this text-layer worker.
+Task A8 is implemented. The next task should be separately approved and should choose among deployment artifact/runtime verification, independent health probes, OCR recovery, Phase 3 chunking/embeddings, or frontend work. Keep the Rust parser as Texoryn's default PDF extraction provider. OCR recovery must verify PNG rendering on the approved runtime and resolve French data availability; `auto` requires Arabic, French, and English models. It must not be enabled by this text-layer worker.

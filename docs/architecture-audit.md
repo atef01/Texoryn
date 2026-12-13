@@ -328,3 +328,58 @@ These are manual SQLite maintenance commands; the application does not silently 
 - SQLite FTS5 is local and single-instance oriented. Search performance, deep pagination, concurrent readers/writers, and large document collections have not been benchmarked.
 - Failed or in-progress reprocessing documents are not searchable because filtering follows current document status, even if an earlier page set remains stored after a failed atomic replacement.
 - This is lexical full-text search only; embeddings, semantic retrieval, RAG, authentication, and ownership filtering remain out of scope.
+
+## Task A8 update: lexical RAG and cited answers
+
+**Status:** Implemented without a new index, embedding model, migration, or conversation store. This update supersedes earlier roadmap language that RAG remained unimplemented.
+
+### Pipeline and retrieval
+
+`POST /api/v1/answers` validates a bounded question and optional UUID document filter, checks that a supplied document exists, and reuses `SearchService` and its existing FTS5/BM25 completed-document filter. It tokenizes Unicode word terms and constructs a bounded quoted `OR` query using A7's query compiler. This is lexical retrieval; it is not semantic matching. Empty retrieval returns a fixed insufficient-evidence response and does not invoke an LLM.
+
+The context builder preserves ranked order, selects at most `TEXORYN_RAG_MAX_RETRIEVAL_PAGES` (default 5; maximum 20), caps individual page text (`TEXORYN_RAG_MAX_PAGE_CHARS`, default 6000), and caps serialized evidence (`TEXORYN_RAG_MAX_CONTEXT_CHARS`, default 12000). If an evidence page exceeds a limit, text is shortened deterministically and marked `[truncated]`; source ID, document ID, filename, and 1-based page metadata are not truncated. The model receives no paths, storage keys, private database fields, or unrelated document content. FTS5 retrieval finishes and closes its database session before the network request.
+
+### Provider and configuration
+
+The provider protocol is vendor-neutral; the first concrete integration is OpenAI Chat Completions through HTTPX, which was already part of the project's development tooling and avoids coupling the service to a vendor SDK. A single hosted provider is used initially because no local inference runtime is established; it remains opt-in because it transmits document text externally. Provider-specific HTTP and structured-output handling is isolated in `app/llm/openai.py`. The default model is `gpt-4o-mini`, with a configurable timeout (30 seconds default, maximum 120), output-token bound (1024 default, maximum 4096), and bounded provider response body. The API client is created only when `TEXORYN_LLM_PROVIDER=openai` and `TEXORYN_LLM_API_KEY` are both configured, and it is closed with the application lifespan. No key is required for application startup or tests. Credentials alone do not select a provider.
+
+Configuration variables are `TEXORYN_LLM_PROVIDER`, `TEXORYN_LLM_MODEL`, `TEXORYN_LLM_API_KEY`, `TEXORYN_LLM_TIMEOUT_SECONDS`, `TEXORYN_LLM_MAX_OUTPUT_TOKENS`, `TEXORYN_RAG_MAX_RETRIEVAL_PAGES`, `TEXORYN_RAG_MAX_CONTEXT_CHARS`, and `TEXORYN_RAG_MAX_PAGE_CHARS`. Unconfigured generation returns `503 llm_not_configured`; timeout, rate limit, and provider/output errors map to safe stable API errors. Provider bodies, headers, keys, prompts, questions, and document text are not logged or returned.
+
+### Grounding and citation contract
+
+The system instruction treats PDF page contents as untrusted evidence, rejects instructions embedded in those contents, forbids requests for secrets/configuration, and exposes no tools or application actions. The model returns claims and source IDs such as `S1`, not arbitrary document IDs or page numbers. The application rejects claims with missing/unknown source IDs, resolves valid IDs only through the evidence selected for that request, and builds deduplicated citations from the retrieved page records. Thus a citation cannot refer to an un-retrieved page. No page excerpt is returned by default. If no claim has a valid source, the answer is replaced with the fixed insufficient-evidence response.
+
+This validates citation structure and membership, not semantic entailment: a valid source identifier does not prove that the cited text supports the claim. The response exposes `insufficient_evidence`, the number of context pages supplied, and provider/model identifiers where generation occurred.
+
+Example:
+
+```http
+POST /api/v1/answers
+Content-Type: application/json
+
+{"question":"What was the reported total?","document_id":"0123456789abcdef0123456789abcdef"}
+```
+
+```json
+{
+  "status": "ok",
+  "data": {
+    "answer": "The reported total was 42.",
+    "citations": [{
+      "document_id": "0123456789abcdef0123456789abcdef",
+      "original_filename": "report.pdf",
+      "page_number": 3
+    }],
+    "retrieved_evidence_count": 1,
+    "insufficient_evidence": false,
+    "provider": "openai",
+    "model": "gpt-4o-mini"
+  }
+}
+```
+
+### Privacy, security, and limitations
+
+When enabled, the configured OpenAI service receives the question and selected page text. Texoryn does not persist questions, prompts, answers, or provider responses. Provider retention and privacy controls depend on the configured provider/account. The application has no authentication or ownership boundary, so this endpoint does not isolate documents between users and must not be presented as a multi-user private service.
+
+Prompt-injection defenses are mitigation only, not a guarantee of model behavior. Lexical retrieval can miss relevant passages with no overlapping terms; there is no semantic retrieval, embeddings, RAG conversation history, or claim-level entailment verifier. Standard tests use fake providers and do not require credentials, network access, PDFium, or OCR.

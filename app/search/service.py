@@ -32,6 +32,10 @@ _RESULTS_SQL = text(
         d.original_filename AS original_filename,
         d.created_at AS document_created_at,
         p.page_number AS page_number,
+        CASE
+            WHEN :page_text_max_chars > 0 THEN substr(p.text, 1, :page_text_max_chars)
+            ELSE ''
+        END AS page_text,
         p.language AS language,
         p.extractor AS extractor,
         substr(
@@ -76,6 +80,7 @@ class SearchResult:
     document_id: str
     original_filename: str
     page_number: int
+    page_text: str
     snippet: str
     score: float
     language: str
@@ -111,12 +116,18 @@ class SearchService:
         page: int = 1,
         page_size: int = 20,
         document_id: str | None = None,
+        page_text_max_chars: int = 0,
     ) -> SearchPage:
         match_expr = _compile_query(query)
         if type(page) is not int or not 1 <= page <= _MAX_PAGE:
             raise SearchQueryError("invalid_pagination", "page must be between 1 and 1000000.")
         if type(page_size) is not int or not 1 <= page_size <= _MAX_PAGE_SIZE:
             raise SearchQueryError("invalid_pagination", "page_size must be between 1 and 100.")
+        if type(page_text_max_chars) is not int or not 0 <= page_text_max_chars <= 12001:
+            raise SearchQueryError(
+                "invalid_page_text_limit",
+                "page_text_max_chars must be between 0 and 12001.",
+            )
         normalized_document_id = _normalize_document_id(document_id)
         offset = (page - 1) * page_size
         markers = uuid4().hex
@@ -134,6 +145,7 @@ class SearchService:
                         "start_marker": start_marker,
                         "end_marker": end_marker,
                         "snippet_max_chars": _SNIPPET_MAX_CHARS,
+                        "page_text_max_chars": page_text_max_chars,
                         "limit": page_size,
                         "offset": offset,
                     },
@@ -143,6 +155,7 @@ class SearchService:
                         document_id=row["document_id"],
                         original_filename=row["original_filename"],
                         page_number=row["page_number"],
+                        page_text=row["page_text"],
                         snippet=_safe_html_snippet(
                             row["raw_snippet"],
                             start_marker=start_marker,

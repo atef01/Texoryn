@@ -1,1 +1,1 @@
-"""LLM provider package placeholder."""
+"""Provider integrations for grounded answer generation."""

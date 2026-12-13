@@ -8,6 +8,7 @@ license = { text = "License not yet established" }
 dependencies = [
     "alembic>=1.14,<2",
     "fastapi>=0.115,<1",
+    "httpx>=0.27,<1",
     "pydantic-settings>=2.7,<3",
     "python-multipart>=0.0.20,<1",
     "sqlalchemy>=2.0,<3",
@@ -16,7 +17,6 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "httpx>=0.27,<1",
     "pytest>=8,<9",
     "ruff>=0.9,<1",
 ]

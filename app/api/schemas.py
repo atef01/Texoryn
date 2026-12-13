@@ -2,8 +2,9 @@
 
 from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.config import Environment
 
@@ -109,6 +110,41 @@ class SearchData(BaseModel):
 class SearchResponse(BaseModel):
     status: Literal["ok"] = "ok"
     data: SearchData
+
+
+class AnswerRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(min_length=1, max_length=2000)
+    document_id: UUID | None = None
+
+    @field_validator("question")
+    @classmethod
+    def require_non_whitespace_question(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("question must not be empty")
+        return normalized
+
+
+class AnswerCitationMetadata(BaseModel):
+    document_id: str
+    original_filename: str
+    page_number: int
+
+
+class AnswerData(BaseModel):
+    answer: str
+    citations: list[AnswerCitationMetadata]
+    retrieved_evidence_count: int
+    insufficient_evidence: bool
+    provider: str | None
+    model: str | None
+
+
+class AnswerResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    data: AnswerData
 
 
 class ErrorDetail(BaseModel):

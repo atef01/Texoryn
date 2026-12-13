@@ -1,6 +1,6 @@
 # Texoryn
 
-Texoryn is a self-hosted, local-first PDF intelligence and retrieval-augmented generation (RAG) platform. This repository contains the Python API, Rust parser adapter, SQLite persistence, secure local PDF upload, durable document processing, and page-level full-text search. Embeddings and RAG are not implemented.
+Texoryn is a self-hosted, local-first PDF intelligence and retrieval-augmented generation (RAG) platform. This repository contains the Python API, Rust parser adapter, SQLite persistence, secure local PDF upload, durable document processing, page-level full-text search, and stateless cited answers. Embeddings and semantic search are not implemented.
 
 ## Current status
 
@@ -15,9 +15,11 @@ Implemented:
 - SQLite document/page models, explicit SQLAlchemy transaction services, and Alembic migrations.
 - Durable SQLite processing jobs, an independent polling worker with leases and bounded attempts, and atomic page persistence.
 - SQLite FTS5 search over completed document pages, with safe snippets and bounded pagination.
+- Stateless lexical RAG answers using the existing FTS5 service, bounded page evidence, and citations validated against pages retrieved for that request.
+- An explicitly selected OpenAI Chat Completions provider with strict structured output, bounded requests, and safe provider errors.
 - Settings, API, and parser-contract tests.
 
-Not implemented: OCR, embeddings, RAG, authentication, and a frontend. The worker invokes the existing Rust parser with `--ocr never`; OCR is not implemented.
+Not implemented: OCR, embeddings, semantic retrieval, authentication, conversation history, and a frontend. The worker invokes the existing Rust parser with `--ocr never`; OCR is not implemented.
 
 ## Architecture decisions
 
@@ -26,18 +28,20 @@ Not implemented: OCR, embeddings, RAG, authentication, and a frontend. The worke
 - **Logging:** The application uses Python's standard logging library with JSON-formatted records; no separate logging service or library is required.
 - **Database:** SQLite with SQLAlchemy 2.x is the initial local-first store, including the existing FTS5 page index. Alembic owns schema changes; application startup never creates tables. PostgreSQL-specific infrastructure is deferred until a demonstrated requirement.
 - **Persistence boundary:** `app/storage/` stores document metadata, extracted page text, and private PDF files. `app/services/documents.py` coordinates database operations with compensating filesystem actions; uploaded bytes are never stored under their client filename.
-- **Environment separation:** Interactive API docs are available in development and disabled in production. Production requires explicit parser and PDFium paths. The current endpoints do not invoke the parser.
+- **Environment separation:** Interactive API docs are available in development and disabled in production. Production requires explicit parser and PDFium paths. The process endpoint only enqueues work; the independent worker invokes the parser.
 - **Parser boundary:** The Rust parser remains an external dependency and Texoryn's default PDF extraction provider. Python owns subprocess execution, timeout/cleanup, JSONL validation, and typed result normalization. The adapter requires explicitly configured runtime paths and never downloads or silently discovers a parser or PDFium library.
 - **OCR:** Disabled for the initial application workflow. Text-layer and OCR health must remain independent when OCR support is implemented.
+- **RAG:** `app/retrieval/` reuses A7's completed-document FTS5 ranking and adds bounded context construction, a provider-neutral interface, and allowlisted source-ID citation mapping. Initial generation uses one explicit OpenAI provider over HTTPS; no provider is selected by default. Questions and answers are not persisted.
+- **Provider privacy:** Retrieved page text and the question are transmitted to OpenAI only when `TEXORYN_LLM_PROVIDER=openai` and an API key are configured. There is no authentication or ownership isolation; do not expose this service as a multi-user endpoint.
 
 ## Prerequisites
 
 - Python 3.11 or newer.
 - SQLite support in Python's standard library with FTS5 enabled.
 - `uv` or Python's built-in `venv` and `pip`.
-- For future parser integration only: the external Rust parser release and an explicitly configured compatible PDFium runtime. The local PDFium binary is not verified for production redistribution.
+- For document processing: the external Rust parser release and an explicitly configured compatible PDFium runtime. The local PDFium binary is not verified for production redistribution.
 
-The API and tests do not require PDFium, Tesseract, network access, or external services. Application startup checks its local SQLite connection; the health route does not require migrated tables or claim database readiness.
+Application startup and the standard test suite do not require PDFium, Tesseract, an API key, or network access. Calling the answer endpoint with a configured provider requires network access to that provider. Application startup checks its local SQLite connection; the health route does not require migrated tables or claim database readiness.
 
 ## Development setup
 
@@ -107,6 +111,14 @@ Settings are read from process environment variables with the `TEXORYN_` prefix.
 | `TEXORYN_WORKER_POLL_INTERVAL_SECONDS` | `1` | Delay between empty queue polls (0.1–60 seconds). |
 | `TEXORYN_WORKER_MAX_ATTEMPTS` | `3` | Maximum claims per document, including the initial attempt (1–20). Failed jobs require an explicit process request to retry. |
 | `TEXORYN_WORKER_LEASE_SECONDS` | parser timeout + `60` | Claim lease; an explicit value must exceed the parser timeout by at least 2 seconds. Expired claims are recovered by the next worker poll. |
+| `TEXORYN_RAG_MAX_RETRIEVAL_PAGES` | `5` | Maximum ranked page records selected from FTS5 (1–20). |
+| `TEXORYN_RAG_MAX_CONTEXT_CHARS` | `12000` | Maximum serialized evidence context size (2048–32000 characters). |
+| `TEXORYN_RAG_MAX_PAGE_CHARS` | `6000` | Maximum page text supplied to the model (256–12000 characters); truncated text is marked explicitly. |
+| `TEXORYN_LLM_PROVIDER` | unset | Must be explicitly set to `openai` to enable generation. No provider is inferred from credentials. |
+| `TEXORYN_LLM_MODEL` | `gpt-4o-mini` | Model identifier sent to the configured OpenAI API. |
+| `TEXORYN_LLM_API_KEY` | unset | OpenAI credential; provide through the process environment or a secret manager, never commit it. |
+| `TEXORYN_LLM_TIMEOUT_SECONDS` | `30` | Provider request timeout in seconds (1–120). |
+| `TEXORYN_LLM_MAX_OUTPUT_TOKENS` | `1024` | Maximum completion token budget (64–4096). |
 
 Development API startup does not need parser paths. To configure the local parser runtime explicitly for future integration, export absolute paths, for example:
 
@@ -176,6 +188,52 @@ GET /api/v1/search?q=%22annual%20report%22%20AND%20revenue&page=1&page_size=20
 
 The FTS5 index is maintained transactionally by the existing page insert/update/delete triggers, including cascading document deletion and atomic page replacement. A transaction rollback also rolls back trigger updates. No new index or migration is introduced for A7. For manual repair, back up the SQLite database first, then execute `INSERT INTO document_pages_fts(document_pages_fts) VALUES('rebuild');`; check external-content consistency with `INSERT INTO document_pages_fts(document_pages_fts, rank) VALUES('integrity-check', 1);`. These are operator maintenance actions, not application-startup behavior.
 
+## Cited answers
+
+`POST /api/v1/answers` accepts a question and optional document restriction. It reuses A7's parameterized FTS5 search over completed documents, selecting at most `TEXORYN_RAG_MAX_RETRIEVAL_PAGES` ranked pages. Natural-language questions are converted to quoted lexical terms joined with `OR`; this is lexical retrieval, not semantic search. The deterministic context builder caps each page and the serialized evidence context, adds source/document/filename/1-based page metadata, and marks any truncated page text. No database transaction stays open during the provider request.
+
+Generation is disabled by default. To enable the initial OpenAI provider, set both variables explicitly and securely:
+
+```bash
+export TEXORYN_LLM_PROVIDER="openai"
+export TEXORYN_LLM_API_KEY="read-from-your-secret-manager"
+```
+
+`TEXORYN_LLM_MODEL`, `TEXORYN_LLM_TIMEOUT_SECONDS`, and `TEXORYN_LLM_MAX_OUTPUT_TOKENS` control the model and bounded request. The application starts without an API key; a request with evidence but no configured provider returns `503 llm_not_configured`. Provider timeouts return a safe `504`; rate limits and provider failures return safe errors without response bodies, headers, keys, or exception messages. The HTTP client is closed with the application lifespan.
+
+Example request:
+
+```http
+POST /api/v1/answers
+Content-Type: application/json
+
+{"question":"What was the reported total?","document_id":"0123456789abcdef0123456789abcdef"}
+```
+
+Example response:
+
+```json
+{
+  "status": "ok",
+  "data": {
+    "answer": "The reported total was 42.",
+    "citations": [{
+      "document_id": "0123456789abcdef0123456789abcdef",
+      "original_filename": "report.pdf",
+      "page_number": 3
+    }],
+    "retrieved_evidence_count": 1,
+    "insufficient_evidence": false,
+    "provider": "openai",
+    "model": "gpt-4o-mini"
+  }
+}
+```
+
+The model returns claim-level source identifiers (such as `S1`), not document IDs or page numbers. Texoryn maps only identifiers in the current bounded evidence set to citations; claims without valid sources are removed, and no fabricated fallback citation is emitted. Citation syntax and membership are validated, but this cannot prove that a cited passage semantically supports every generated claim. If no evidence matches, the endpoint returns a fixed insufficient-evidence answer without calling the provider. No question, answer, prompt, or provider response is persisted or logged. Questions and retrieved document page text are sent to the configured OpenAI service for generation; this is a privacy boundary, not a local-only operation. No authentication or ownership filtering exists.
+
+The system instruction treats PDF text as untrusted evidence, prohibits it from overriding instructions or requesting secrets, and exposes no tools or application actions to the model. This is a prompt-injection mitigation, not a guarantee against model error. The endpoint rejects request bodies larger than 16 KiB; context and output sizes are also bounded. Lexical FTS5 can miss relevant passages that do not share question terms.
+
 ## Private file storage and consistency
 
 The configured storage root is created as a private directory (`0700`); files are created with `0600` permissions and generated UUID-hex storage keys. The original filename is metadata only and cannot select a storage path. Uploads are hashed and written in bounded chunks to an exclusive temporary file, flushed, and atomically published without replacing an existing key. No database row is created if storage finalization fails.
@@ -194,7 +252,8 @@ After publication, Texoryn inserts the document row in its own SQLite transactio
 
 ## Current limitations
 
-- No OCR, embeddings, LLM/RAG, authorization, or user interface.
+- No OCR, embeddings, semantic retrieval, authorization, persistent conversation history, or user interface.
+- RAG is lexical and stateless. Citation IDs are checked against retrieved pages, but semantic entailment is not automatically verified. The optional OpenAI provider receives question and retrieved page content; provider retention and privacy controls are governed by the configured provider/account.
 - PDF validation is limited to extension, media type, non-empty content, and a basic signature check; it is not structural validation or malware scanning.
 - Database schema changes require explicit Alembic migrations. SQLite is the current single-instance local-first choice; multi-process/high-concurrency deployment and database backup/restore procedures remain unvalidated.
 - The worker is a local single-host design, not a distributed queue. SQLite write contention, multi-host operation, and production throughput have not been benchmarked.

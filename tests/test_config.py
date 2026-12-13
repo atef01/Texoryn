@@ -39,6 +39,31 @@ def test_development_can_start_without_parser_runtime(tmp_path: Path) -> None:
     assert settings.api_docs_enabled
 
 
+def test_llm_provider_is_opt_in_and_credentials_are_optional(tmp_path: Path) -> None:
+    settings = Settings(environment="test", data_dir=tmp_path)
+    assert settings.llm_provider is None
+    assert settings.llm_api_key is None
+
+    selected_without_key = Settings(
+        environment="test",
+        data_dir=tmp_path,
+        llm_provider="openai",
+    )
+    assert selected_without_key.llm_provider == "openai"
+    assert selected_without_key.llm_api_key is None
+
+    configured = Settings(
+        environment="test",
+        data_dir=tmp_path,
+        llm_provider="openai",
+        llm_api_key="secret-value",
+    )
+    assert configured.llm_api_key is not None
+    assert "secret-value" not in repr(configured.llm_api_key)
+    with pytest.raises(ValidationError):
+        Settings(environment="test", llm_timeout_seconds=0)
+
+
 def test_production_requires_explicit_parser_runtime(tmp_path: Path) -> None:
     with pytest.raises(ValidationError, match="production requires explicit configuration"):
         Settings(environment="production", data_dir=tmp_path)

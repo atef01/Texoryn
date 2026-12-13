@@ -4,11 +4,12 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Environment = Literal["development", "test", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+LLMProviderName = Literal["openai"]
 
 
 class Settings(BaseSettings):
@@ -39,6 +40,14 @@ class Settings(BaseSettings):
     worker_poll_interval_seconds: float = Field(default=1.0, ge=0.1, le=60)
     worker_max_attempts: int = Field(default=3, ge=1, le=20)
     worker_lease_seconds: int | None = Field(default=None, ge=1, le=172800)
+    rag_max_retrieval_pages: int = Field(default=5, ge=1, le=20)
+    rag_max_context_chars: int = Field(default=12000, ge=2048, le=32000)
+    rag_max_page_chars: int = Field(default=6000, ge=256, le=12000)
+    llm_provider: LLMProviderName | None = None
+    llm_model: str = Field(default="gpt-4o-mini", min_length=1, max_length=128)
+    llm_api_key: SecretStr | None = None
+    llm_timeout_seconds: float = Field(default=30.0, ge=1, le=120)
+    llm_max_output_tokens: int = Field(default=1024, ge=64, le=4096)
 
     @field_validator(
         "data_dir",
