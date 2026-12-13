@@ -13,9 +13,12 @@ from app.api.schemas import (
     DocumentListResponse,
     DocumentMetadata,
     DocumentResponse,
+    ProcessingJobMetadata,
+    ProcessingJobResponse,
 )
+from app.ingestion.queue import ProcessingQueue, ProcessingQueueError
 from app.services.documents import DocumentWorkflow, DocumentWorkflowError
-from app.storage.documents import DocumentNotFoundError, DocumentServiceError
+from app.storage.documents import DocumentBusyError, DocumentNotFoundError, DocumentServiceError
 from app.storage.files import FileStorageError, UploadRejectedError
 from app.storage.models import Document
 
@@ -24,6 +27,10 @@ router = APIRouter(prefix="/api/v1/documents", tags=["documents"])
 
 def _workflow(request: Request) -> DocumentWorkflow:
     return request.app.state.document_workflow
+
+
+def _processing_queue(request: Request) -> ProcessingQueue:
+    return request.app.state.processing_queue
 
 
 def _metadata(document: Document) -> DocumentMetadata:
@@ -112,12 +119,60 @@ def get_document(request: Request, document_id: str) -> DocumentResponse:
     return DocumentResponse(data=_metadata(document))
 
 
+@router.post(
+    "/{document_id}/process",
+    response_model=ProcessingJobResponse,
+    status_code=202,
+)
+def process_document(request: Request, document_id: str) -> ProcessingJobResponse:
+    try:
+        job = _processing_queue(request).enqueue(
+            document_id,
+            max_attempts=request.app.state.settings.worker_max_attempts,
+        )
+    except DocumentNotFoundError:
+        raise APIError(404, "not_found", "Document was not found.") from None
+    except ProcessingQueueError as exc:
+        status_code = {
+            "invalid_document_id": 400,
+            "document_already_completed": 409,
+            "retry_exhausted": 409,
+            "processing_state_invalid": 409,
+            "processing_enqueue_failed": 503,
+        }.get(exc.code, 500)
+        message = (
+            "The document has already completed processing."
+            if exc.code == "document_already_completed"
+            else "The document cannot be queued for processing."
+        )
+        raise APIError(status_code, exc.code, message) from None
+    return ProcessingJobResponse(
+        data=ProcessingJobMetadata(
+            id=job.id,
+            document_id=job.document_id,
+            status=job.status,
+            attempt_count=job.attempt_count,
+            max_attempts=request.app.state.settings.worker_max_attempts,
+            created_at=job.created_at,
+            updated_at=job.updated_at,
+            completed_at=job.completed_at,
+            error_code=job.error_code,
+        )
+    )
+
+
 @router.delete("/{document_id}", response_model=DocumentDeletedResponse)
 def delete_document(request: Request, document_id: str) -> DocumentDeletedResponse:
     try:
         _workflow(request).delete(document_id)
     except DocumentNotFoundError:
         raise APIError(404, "not_found", "Document was not found.") from None
+    except DocumentBusyError:
+        raise APIError(
+            409,
+            "processing_in_progress",
+            "A queued or processing document cannot be deleted.",
+        ) from None
     except DocumentServiceError:
         raise APIError(400, "invalid_document_id", "The document identifier is invalid.") from None
     except FileStorageError:

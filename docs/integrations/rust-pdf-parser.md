@@ -188,7 +188,7 @@ The original integration notes recorded a two-page text-PDF smoke check of a loc
 
 ## Implemented Python adapter
 
-`app/parsers/rust.py` is the only application module that knows the parser CLI and JSONL contract. `RustParserAdapter` returns immutable typed dataclasses from `models.py`; parser failures use HTTP-independent structured errors from `errors.py`. The adapter is not connected to an upload route or persistence workflow.
+`app/parsers/rust.py` is the only application module that knows the parser CLI and JSONL contract. `RustParserAdapter` returns immutable typed dataclasses from `models.py`; parser failures use HTTP-independent structured errors from `errors.py`. The A6 processing worker invokes this adapter; it does not duplicate parser command construction or JSONL parsing.
 
 The current invocation is equivalent to:
 
@@ -222,3 +222,32 @@ The adapter rejects missing or unreadable output, empty files, malformed or non-
 It also verifies that strings, integer fields (not booleans), and the `ocr` boolean have the expected types; language matches the request; page numbers are contiguous and 1-based; `page_count` is positive and consistent; and the total record count equals `page_count`. `source_path` must equal the absolute input path passed to the parser and is metadata only, never trusted for filesystem access. `extractor` must be `text_layer`, `ocr` must be false, and `ocr_confidence` must be null because OCR is forbidden for this adapter. `text_norm` must exactly equal the parser's documented normalization of `text` (trim each line, remove empty lines, join with spaces). Any violation rejects the entire result; malformed records are never skipped.
 
 The adapter does not validate document checksums or pin a parser version. The Rust CLI has no version option, so a deployable parser artifact still needs external release identity and digest controls.
+
+## A6 document processing worker
+
+The API endpoint `POST /api/v1/documents/{document_id}/process` only enqueues work in the SQLite database and returns `202 Accepted`. It does not invoke the parser in the request. The independent worker is started with:
+
+```bash
+texoryn-app worker
+```
+
+The worker requires a migrated database and explicit `TEXORYN_PARSER_EXECUTABLE` and `TEXORYN_PDFIUM_DIR` settings. It never searches `PATH` for the parser or system PDFium. It obtains the document's generated storage key from the database, verifies the corresponding regular file through the private storage service, and passes that internal path to `RustParserAdapter.parse()`. API input never supplies a filesystem path. The file remains in the private storage root; the adapter uses its existing isolated per-invocation workspace for absolute JSONL/cache outputs and cleanup.
+
+### Job state and retry behavior
+
+- One durable `processing_jobs` row exists per document. Enqueueing and the document `uploaded -> queued` transition are one transaction. Duplicate requests while queued or processing reuse the existing job.
+- Completed documents receive `409` and are not silently reprocessed. A failed document can be explicitly retried by another process request until `TEXORYN_WORKER_MAX_ATTEMPTS` is reached. The count increments at claim time; normal parser failures are terminal until an explicit retry.
+- The worker claims a job with a conditional update and changes the document to `processing` in the same short SQLite transaction. No database transaction is held while parsing. The worker then commits all extracted pages, document completion metadata, and job completion together.
+- The lease duration defaults to `TEXORYN_PARSER_TIMEOUT_SECONDS + 60` and a configured lease must exceed the parser timeout. A later worker poll requeues an expired claim while attempts remain; an exhausted claim fails with `worker_interrupted`. This permits recovery after restart but is not distributed scheduling or a host-suspension-proof lock.
+- `SIGINT`/`SIGTERM` stops polling and allows the current bounded parser invocation to finish. Abrupt shutdown is handled by lease expiry. The adapter terminates/reaps the process group on POSIX; on other platforms it can only guarantee direct-child cleanup.
+- Job and document errors contain stable codes only. Raw stderr, exception text, executable/PDFium paths, and extracted page text are not returned by the processing endpoint or stored as error details.
+
+### Extraction behavior and deployment limits
+
+The initial worker passes `--ocr never` through the adapter. Text-layer extraction therefore does not require Tesseract or trained-data files; there is no OCR fallback. The adapter's existing strict JSONL validation remains unchanged, and the complete output must be valid before any page write starts. Page sequence/count, schema, extractor/OCR, and normalization validation are not repeated with weaker rules in the worker.
+
+The worker rejects an empty result, retains legitimate empty-text pages, and persists the parser's exact `text_norm`. An insertion or database failure rolls back page replacement, document completion, and job completion together. Completed documents cannot be reprocessed through the current API; therefore a failed new attempt cannot replace or remove an existing completed page set.
+
+The parser project's current documentation reports PNG support and an image round-trip test. This is not a Texoryn-managed OCR runtime validation. OCR remains disabled; the local trained-data bundle lacks `fra.traineddata`, and `auto` OCR requires `ara`, `fra`, and `eng`. Older application audit notes recorded a PNG encoding failure; that report is historical and does not override the current parser documentation, but must be reconciled by an approved runtime smoke test before OCR can be enabled.
+
+The bundled PDFium runtime currently targets Linux x86-64. The A6 integration and its fake-executable tests do not establish production PDFium approval, artifact provenance, deployment compatibility, or redistribution rights. A Docker/runtime deployment must supply a compatible explicitly configured parser/PDFium pair. SQLite protects claims with short conditional transactions, but multi-host scheduling and high write concurrency are out of scope.

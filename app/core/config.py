@@ -36,6 +36,9 @@ class Settings(BaseSettings):
         gt=0,
         le=512 * 1024 * 1024,
     )
+    worker_poll_interval_seconds: float = Field(default=1.0, ge=0.1, le=60)
+    worker_max_attempts: int = Field(default=3, ge=1, le=20)
+    worker_lease_seconds: int | None = Field(default=None, ge=1, le=172800)
 
     @field_validator(
         "data_dir",
@@ -60,6 +63,10 @@ class Settings(BaseSettings):
             self.document_storage_dir = self.data_dir / "documents"
         if self.database_path is None:
             self.database_path = self.data_dir / "texoryn.sqlite3"
+        if self.worker_lease_seconds is None:
+            self.worker_lease_seconds = self.parser_timeout_seconds + 60
+        elif self.worker_lease_seconds <= self.parser_timeout_seconds + 1:
+            raise ValueError("worker lease must exceed the parser timeout by at least 2 seconds")
 
         if self.parser_executable is not None:
             if not self.parser_executable.is_file():

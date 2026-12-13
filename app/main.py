@@ -16,6 +16,7 @@ from app.infrastructure.database import (
     dispose_database_engine,
 )
 from app.infrastructure.logging import configure_logging
+from app.ingestion.queue import ProcessingQueue
 from app.services.documents import DocumentWorkflow
 from app.storage.documents import DocumentService
 from app.storage.files import LocalFileStorage
@@ -35,6 +36,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 connection.exec_driver_sql("SELECT 1")
             app.state.database_engine = engine
             app.state.database_sessions = create_session_factory(engine)
+            app.state.processing_queue = ProcessingQueue(app.state.database_sessions)
             if resolved_settings.document_storage_dir is None:
                 raise RuntimeError("document storage path is not configured")
             app.state.document_workflow = DocumentWorkflow(

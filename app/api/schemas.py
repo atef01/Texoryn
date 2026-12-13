@@ -70,6 +70,23 @@ class DocumentDeletedResponse(BaseModel):
     data: DocumentDeleted
 
 
+class ProcessingJobMetadata(BaseModel):
+    id: str
+    document_id: str
+    status: Literal["queued", "processing", "completed", "failed"]
+    attempt_count: int
+    max_attempts: int
+    created_at: datetime
+    updated_at: datetime
+    completed_at: datetime | None
+    error_code: str | None
+
+
+class ProcessingJobResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    data: ProcessingJobMetadata
+
+
 class ErrorDetail(BaseModel):
     code: str
     message: str

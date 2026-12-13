@@ -29,6 +29,10 @@ class FileStorageError(Exception):
     """A local storage operation failed without exposing filesystem details."""
 
 
+class StoredFileMissingError(FileStorageError):
+    """A document's generated storage object is missing."""
+
+
 @dataclass(frozen=True)
 class StoredFile:
     storage_key: str
@@ -189,6 +193,29 @@ class LocalFileStorage:
             raise
         except OSError:
             raise FileStorageError("stored file could not be removed") from None
+        finally:
+            os.close(root_fd)
+
+    def resolve_for_read(self, storage_key: str) -> Path:
+        """Return a verified regular file path for internal parser execution."""
+        key = _validate_storage_key(storage_key)
+        root_fd = self._open_root()
+        try:
+            try:
+                file_info = os.stat(key, dir_fd=root_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                raise StoredFileMissingError("stored PDF is missing") from None
+            if not stat.S_ISREG(file_info.st_mode):
+                raise FileStorageError("stored PDF is not a regular file")
+            root = self._root.resolve(strict=True)
+            path = (root / key).resolve(strict=True)
+            if path.parent != root or not stat.S_ISREG(path.stat().st_mode):
+                raise FileStorageError("stored PDF is outside private storage")
+            return path
+        except FileStorageError:
+            raise
+        except OSError:
+            raise FileStorageError("stored PDF is unavailable") from None
         finally:
             os.close(root_fd)
 

@@ -166,3 +166,61 @@ class DocumentPage(Base):
         nullable=False,
         default=utc_now,
     )
+
+
+class ProcessingJob(Base):
+    __tablename__ = "processing_jobs"
+    __table_args__ = (
+        CheckConstraint("length(id) = 32", name="ck_processing_jobs_id_uuid_hex"),
+        CheckConstraint(
+            "status IN ('queued', 'processing', 'completed', 'failed')",
+            name="ck_processing_jobs_status",
+        ),
+        CheckConstraint("attempt_count >= 0", name="ck_processing_jobs_attempt_count"),
+        CheckConstraint(
+            "(status = 'failed' AND error_code IS NOT NULL) "
+            "OR (status != 'failed' AND error_code IS NULL)",
+            name="ck_processing_jobs_error_code_status",
+        ),
+        CheckConstraint(
+            "(status = 'processing' AND lease_expires_at IS NOT NULL AND worker_id IS NOT NULL) "
+            "OR (status != 'processing' AND lease_expires_at IS NULL AND worker_id IS NULL)",
+            name="ck_processing_jobs_lease_status",
+        ),
+        CheckConstraint(
+            "status != 'completed' OR completed_at IS NOT NULL",
+            name="ck_processing_jobs_completed_at",
+        ),
+        UniqueConstraint("document_id", name="uq_processing_jobs_document"),
+        Index("ix_processing_jobs_status_created", "status", "created_at"),
+        Index("ix_processing_jobs_status_lease", "status", "lease_expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(
+        String(32),
+        primary_key=True,
+        default=lambda: uuid4().hex,
+    )
+    document_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("documents.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    error_code: Mapped[str | None] = mapped_column(String(100))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    worker_id: Mapped[str | None] = mapped_column(String(32))

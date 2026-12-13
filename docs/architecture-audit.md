@@ -256,3 +256,37 @@ At the A4 checkpoint, there were no upload endpoints or file writes, worker jobs
 Upload finalizes the filesystem object before inserting the document row. A database error triggers best-effort removal of the new file; a storage-finalization error creates no row. Deletion hides the file under a private tombstone, commits the existing database cascade, then removes the tombstone. If the database delete fails, the storage service attempts to restore the file. Missing files do not prevent document deletion.
 
 The filesystem and database are not one atomic transaction. A crash after file publication but before the database commit may leave an orphan; if compensation cleanup itself fails, the API reports an error and an orphan may remain. A crash during deletion may leave a tombstone or a record requiring file recovery. There is no recovery job or reconciliation command. FastAPI's multipart parser may spool request data before the route applies the per-file byte limit; an upstream total-request limit is still advisable. The service has no authentication or ownership isolation and should remain local/private.
+
+## Task A6 update: durable document processing
+
+**Status:** Implemented in `texoryn-app/`. The integration calls the existing external Rust executable through `app/parsers/rust.py`; the parser repository is unchanged.
+
+### Queue and API behavior
+
+- `POST /api/v1/documents/{id}/process` transactionally creates or reuses one `processing_jobs` row per document and changes the document from `uploaded` to `queued`. It returns `202` with job ID, state, attempt count/limit, timestamps, and a safe error code only.
+- Requests for already queued or processing documents return the existing job. Completed documents return `409`; they are not silently reset or reprocessed. A failed document may be explicitly queued again until the configured claim limit is reached. The endpoint never executes the parser.
+- `processing_jobs` stores job/document IDs, status, attempt count, created/updated/started/completed timestamps, safe error code, lease expiry, and internal worker ID. Constraints enforce one job per document, valid statuses, and lease/error consistency. Document deletion cascades to its job and pages, but queued/processing documents cannot be deleted through the API.
+
+### Worker and lifecycle
+
+- Run a separate worker process with `texoryn-app worker`. It requires `TEXORYN_PARSER_EXECUTABLE`, `TEXORYN_PDFIUM_DIR`, a migrated database, and the private document storage root. The API does not launch a worker in its lifespan.
+- Claims use a conditional database update inside a short transaction. The document and job transition to `processing` together; no database transaction remains open while the parser runs. One worker process handles one parser invocation at a time.
+- A lease defaults to the parser timeout plus 60 seconds and must exceed the configured outer parser timeout. After a crash, the next poll requeues an expired claim while attempts remain; an exhausted stale claim fails with `worker_interrupted`. No heartbeat is needed for the bounded single invocation; a lease is not a hard real-time guarantee if the host pauses for longer than its configured margin.
+- Parser/configuration/output/persistence failures are converted to constrained error codes; raw stderr, exception text, executable/PDFium paths, and document text are not returned or stored. Each normal failed attempt requires an explicit API retry. Maximum attempts prevent repeated retry requests from looping indefinitely.
+- SIGINT/SIGTERM stops polling and allows the current parser invocation to finish within its outer timeout. Abrupt process termination is handled by lease recovery. The existing adapter performs cancellation cleanup; process-tree termination is process-group based on POSIX and direct-child only on other platforms.
+
+### Extraction transaction and limits
+
+- The worker obtains the generated storage key from the document row and resolves the file through private storage. It never accepts a source path from an API request. It uses the unchanged adapter, which passes explicit PDFium configuration, `--ocr never`, the configured language, isolated absolute cache/output paths, and bounded time/output limits.
+- The adapter's existing strict JSONL checks remain authoritative: exact schema/types, UTF-8/JSON validity, ordered contiguous 1-based pages, consistent page count and record count, language/source checks, extractor/OCR agreement, null text-layer confidence, and exact documented `text_norm`. Any malformed or zero-page result fails the full job.
+- All validated page rows (including empty page text), document completion metadata/status, and job completion commit in one SQLite transaction. Existing rows are not deleted until that transaction; any failed replacement rolls back the full replacement. Completed documents are not reprocessing-eligible through the current API.
+- The database-backed queue survives application restarts, but SQLite is a single-host local-first store. Multiple workers are protected against duplicate job claims, but SQLite write contention and throughput are not benchmarked; this is not a distributed queue.
+- Text-layer extraction is the only enabled path. OCR remains disabled and has no independent health probe. The current parser documentation reports PNG support and a round-trip test, but Texoryn has not validated a managed OCR runtime; the local trained-data bundle lacks French data, and `auto` OCR requires Arabic, French, and English. Tesseract and trained data are not required for this workflow.
+- The bundled PDFium runtime currently targets Linux x86-64. This integration does not establish production PDFium approval, artifact provenance, deployment compatibility, or redistribution rights. A Docker/runtime image must provide a matching explicitly configured parser and PDFium installation.
+
+### Remaining limitations
+
+- No automatic retry for ordinary parser failures, job cancellation endpoint, OCR, parser health/readiness probe, ownership/authentication, page-content API, search, or RAG.
+- A crashed worker is only recovered on a subsequent worker poll; if no worker restarts, jobs remain leased until one does.
+- A worker paused longer than its lease may be recovered and reclaimed while its parser process is still alive. The lease is deliberately longer than the configured parser deadline, but extreme host suspension is not fenced at the parser OS-process level.
+- File deletion and the database job cascade are not one atomic transaction. API deletion is rejected for queued/processing documents, but filesystem/database crash windows from A5 remain.

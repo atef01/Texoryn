@@ -78,3 +78,14 @@ def test_rejects_non_executable_parser(tmp_path: Path) -> None:
     parser.write_text("not executable", encoding="utf-8")
     with pytest.raises(ValidationError, match="must be executable"):
         Settings(parser_executable=parser, pdfium_dir=tmp_path)
+
+
+def test_worker_lease_exceeds_outer_parser_timeout() -> None:
+    settings = Settings(environment="test", parser_timeout_seconds=10)
+    assert settings.worker_lease_seconds == 70
+    with pytest.raises(ValidationError, match="worker lease must exceed"):
+        Settings(
+            environment="test",
+            parser_timeout_seconds=10,
+            worker_lease_seconds=11,
+        )

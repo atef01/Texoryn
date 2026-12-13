@@ -39,6 +39,10 @@ class InvalidStatusTransitionError(DocumentServiceError):
     """Requested document state change is not allowed."""
 
 
+class DocumentBusyError(DocumentServiceError):
+    """Document cannot be deleted while processing work is active."""
+
+
 _ALLOWED_TRANSITIONS = {
     DocumentStatus.UPLOADED: frozenset(
         {DocumentStatus.QUEUED, DocumentStatus.PROCESSING, DocumentStatus.FAILED}
@@ -160,39 +164,8 @@ class DocumentService:
     ) -> Document:
         identifier = self._validate_identifier(document_id)
         page_data = self._validate_pages(pages)
-        language = page_data[0].language
-        extractors = {page.extractor for page in page_data}
-        document_extractor = next(iter(extractors)) if len(extractors) == 1 else "mixed"
-
         with self._sessions.begin() as session:
-            document = session.get(Document, identifier)
-            if document is None:
-                raise DocumentNotFoundError("document was not found")
-            if document.status != DocumentStatus.PROCESSING:
-                raise InvalidStatusTransitionError(
-                    "pages can only be saved while a document is processing"
-                )
-            session.execute(delete(DocumentPage).where(DocumentPage.document_id == identifier))
-            session.add_all(
-                DocumentPage(
-                    document_id=identifier,
-                    page_number=page.page,
-                    text=page.text,
-                    text_norm=page.text_norm,
-                    language=page.language,
-                    extractor=page.extractor,
-                )
-                for page in page_data
-            )
-            document.page_count = len(page_data)
-            document.language = language
-            document.extractor = document_extractor
-            document.status = DocumentStatus.COMPLETED
-            document.processed_at = datetime.now(UTC)
-            document.updated_at = document.processed_at
-            document.error_code = None
-            session.flush()
-        return document
+            return persist_extracted_pages(session, identifier, page_data)
 
     def get_pages(self, document_id: str) -> tuple[DocumentPage, ...]:
         identifier = self._validate_identifier(document_id)
@@ -212,6 +185,8 @@ class DocumentService:
             document = session.get(Document, identifier)
             if document is None:
                 raise DocumentNotFoundError("document was not found")
+            if document.status in {DocumentStatus.QUEUED, DocumentStatus.PROCESSING}:
+                raise DocumentBusyError("document processing is active")
             session.delete(document)
             session.flush()
 
@@ -244,42 +219,85 @@ class DocumentService:
 
     @staticmethod
     def _validate_pages(pages: Sequence[ExtractedPage]) -> tuple[ExtractedPage, ...]:
-        if not pages:
-            raise DocumentServiceError("at least one page record is required")
-        if any(not isinstance(page, ExtractedPage) for page in pages):
-            raise DocumentServiceError("page records must use the extracted-page model")
-        page_count = len(pages)
-        expected_language = pages[0].language
-        validated: list[ExtractedPage] = []
-        for expected_number, page in enumerate(pages, start=1):
-            if (
-                type(page.page) is not int
-                or page.page != expected_number
-                or type(page.page_count) is not int
-                or page.page_count != page_count
-            ):
-                raise DocumentServiceError(
-                    "page records must be contiguous and have a consistent count"
-                )
-            if (
-                not isinstance(page.language, str)
-                or page.language not in _LANGUAGES
-                or page.language != expected_language
-            ):
-                raise DocumentServiceError("page records must use one supported language")
-            if (
-                not isinstance(page.extractor, str)
-                or page.extractor not in _EXTRACTORS
-                or type(page.ocr) is not bool
-                or page.ocr != (page.extractor == "ocr")
-            ):
-                raise DocumentServiceError("page extractor and OCR flag are inconsistent")
-            if type(page.text) is not str or type(page.text_norm) is not str:
-                raise DocumentServiceError("page text fields must be strings")
-            expected_norm = " ".join(
-                part for line in page.text.split("\n") if (part := line.strip())
+        return validate_extracted_pages(pages)
+
+
+def validate_extracted_pages(pages: Sequence[ExtractedPage]) -> tuple[ExtractedPage, ...]:
+    """Validate a complete parser result before opening a persistence transaction."""
+    if not pages:
+        raise DocumentServiceError("at least one page record is required")
+    if any(not isinstance(page, ExtractedPage) for page in pages):
+        raise DocumentServiceError("page records must use the extracted-page model")
+    page_count = len(pages)
+    expected_language = pages[0].language
+    validated: list[ExtractedPage] = []
+    for expected_number, page in enumerate(pages, start=1):
+        if (
+            type(page.page) is not int
+            or page.page != expected_number
+            or type(page.page_count) is not int
+            or page.page_count != page_count
+        ):
+            raise DocumentServiceError(
+                "page records must be contiguous and have a consistent count"
             )
-            if page.text_norm != expected_norm:
-                raise DocumentServiceError("page text_norm is not normalized")
-            validated.append(page)
-        return tuple(validated)
+        if (
+            not isinstance(page.language, str)
+            or page.language not in _LANGUAGES
+            or page.language != expected_language
+        ):
+            raise DocumentServiceError("page records must use one supported language")
+        if (
+            not isinstance(page.extractor, str)
+            or page.extractor not in _EXTRACTORS
+            or type(page.ocr) is not bool
+            or page.ocr != (page.extractor == "ocr")
+        ):
+            raise DocumentServiceError("page extractor and OCR flag are inconsistent")
+        if type(page.text) is not str or type(page.text_norm) is not str:
+            raise DocumentServiceError("page text fields must be strings")
+        expected_norm = " ".join(part for line in page.text.split("\n") if (part := line.strip()))
+        if page.text_norm != expected_norm:
+            raise DocumentServiceError("page text_norm is not normalized")
+        validated.append(page)
+    return tuple(validated)
+
+
+def persist_extracted_pages(
+    session: Session,
+    document_id: str,
+    pages: Sequence[ExtractedPage],
+) -> Document:
+    """Persist an already validated page set inside the caller's transaction."""
+    page_data = tuple(pages)
+    language = page_data[0].language
+    extractors = {page.extractor for page in page_data}
+    document_extractor = next(iter(extractors)) if len(extractors) == 1 else "mixed"
+
+    document = session.get(Document, document_id)
+    if document is None:
+        raise DocumentNotFoundError("document was not found")
+    if document.status != DocumentStatus.PROCESSING:
+        raise InvalidStatusTransitionError("pages can only be saved while a document is processing")
+    session.execute(delete(DocumentPage).where(DocumentPage.document_id == document_id))
+    session.add_all(
+        DocumentPage(
+            document_id=document_id,
+            page_number=page.page,
+            text=page.text,
+            text_norm=page.text_norm,
+            language=page.language,
+            extractor=page.extractor,
+        )
+        for page in page_data
+    )
+    now = datetime.now(UTC)
+    document.page_count = len(page_data)
+    document.language = language
+    document.extractor = document_extractor
+    document.status = DocumentStatus.COMPLETED
+    document.processed_at = now
+    document.updated_at = now
+    document.error_code = None
+    session.flush()
+    return document

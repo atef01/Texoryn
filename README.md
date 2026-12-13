@@ -1,6 +1,6 @@
 # Texoryn
 
-Texoryn is a planned self-hosted, local-first PDF intelligence and retrieval-augmented generation (RAG) platform. This repository contains the Python API foundation, Rust parser adapter, SQLite persistence, and secure local PDF upload workflow; parsing, background processing, and RAG are not implemented.
+Texoryn is a planned self-hosted, local-first PDF intelligence and retrieval-augmented generation (RAG) platform. This repository contains the Python API, Rust parser adapter, SQLite persistence, secure local PDF upload, and a durable document-processing workflow. Search, embeddings, and RAG are not implemented.
 
 ## Current status
 
@@ -13,9 +13,10 @@ Implemented:
 - PDF upload, metadata listing/retrieval, and deletion endpoints backed by private local storage.
 - Async Rust parser adapter with explicit executable/PDFium configuration, subprocess timeout handling, bounded output, and strict JSONL validation.
 - SQLite document/page models, explicit SQLAlchemy transaction services, and Alembic migrations.
+- Durable SQLite processing jobs, an independent polling worker with leases and bounded attempts, and atomic page persistence.
 - Settings, API, and parser-contract tests.
 
-Not implemented: PDF parsing, background processing, search, embeddings, RAG, authentication, and a frontend. Uploads create `UPLOADED` records but do not invoke the parser. The adapter always passes `--ocr never`; OCR is not implemented.
+Not implemented: OCR, search, embeddings, RAG, authentication, and a frontend. The worker invokes the existing Rust parser with `--ocr never`; OCR is not implemented.
 
 ## Architecture decisions
 
@@ -57,6 +58,14 @@ Alternatively, run the ASGI application with:
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
+After applying migrations and configuring explicit parser/PDFium paths, run a separate worker process:
+
+```bash
+texoryn-app worker
+```
+
+The worker does not start with the API. It polls SQLite, claims jobs transactionally, and processes one document at a time per worker process. Multiple local workers can claim different jobs, but SQLite remains a single-host, limited-write-concurrency database.
+
 Run tests and checks with:
 
 ```bash
@@ -90,10 +99,13 @@ Settings are read from process environment variables with the `TEXORYN_` prefix.
 | `TEXORYN_DATABASE_PATH` | `<data-dir>/texoryn.sqlite3` | Absolute SQLite database file path. |
 | `TEXORYN_DOCUMENT_STORAGE_DIR` | `<data-dir>/documents` | Private directory for PDF files; created with mode `0700`. |
 | `TEXORYN_MAX_UPLOAD_SIZE_BYTES` | `26214400` | Maximum PDF file payload (25 MiB), enforced while reading the upload in bounded chunks. |
-| `TEXORYN_PARSER_EXECUTABLE` | unset | Absolute executable path. Optional in development; required in production. |
-| `TEXORYN_PDFIUM_DIR` | unset | Explicit absolute PDFium directory. Optional in development; required in production. No path is auto-discovered and an invalid configured directory is rejected. |
+| `TEXORYN_PARSER_EXECUTABLE` | unset | Absolute executable path. Optional for API-only development; required by the worker and in production. |
+| `TEXORYN_PDFIUM_DIR` | unset | Explicit absolute PDFium directory. Optional for API-only development; required by the worker and in production. No path is auto-discovered and an invalid configured directory is rejected. |
 | `TEXORYN_PARSER_TIMEOUT_SECONDS` | `1860` | Outer parser subprocess timeout in seconds. |
 | `TEXORYN_PARSER_OUTPUT_MAX_BYTES` | `134217728` | Maximum parser JSONL output size (128 MiB default, 512 MiB maximum). |
+| `TEXORYN_WORKER_POLL_INTERVAL_SECONDS` | `1` | Delay between empty queue polls (0.1–60 seconds). |
+| `TEXORYN_WORKER_MAX_ATTEMPTS` | `3` | Maximum claims per document, including the initial attempt (1–20). Failed jobs require an explicit process request to retry. |
+| `TEXORYN_WORKER_LEASE_SECONDS` | parser timeout + `60` | Claim lease; an explicit value must exceed the parser timeout by at least 2 seconds. Expired claims are recovered by the next worker poll. |
 
 Development API startup does not need parser paths. To configure the local parser runtime explicitly for future integration, export absolute paths, for example:
 
@@ -117,6 +129,14 @@ Successful endpoints use the envelope `{"status":"ok","data":...}`. Errors use `
 
 Responses include the ID, original display filename, content type, size, SHA-256, lifecycle metadata, and safe error code. They never include a storage key or filesystem path. The endpoint accepts the `application/pdf` media type and a `.pdf` filename. It enforces the configured limit against bytes read from the upload stream, independent of `Content-Length`. The file must contain `%PDF-` within its first 1024 bytes and be non-empty. This is basic signature validation only: it does not verify PDF structure, page count, embedded content, malware, or decompression/resource behavior; full structural validation belongs to the parsing stage.
 
+## Document processing
+
+`POST /api/v1/documents/{document_id}/process` returns `202 Accepted` with a safe job summary. It queues an uploaded document without running the parser in the request. Repeated requests for queued or processing documents return the existing job. Completed documents return `409` and are not silently reset or reprocessed. A failed document can be explicitly retried by posting again until `TEXORYN_WORKER_MAX_ATTEMPTS` is reached; retry attempts are counted when claimed.
+
+The worker obtains the generated storage key from the database, verifies the file through private storage, and invokes the existing Rust adapter. The adapter requires explicit parser and PDFium configuration, uses `--ocr never`, avoids shell execution, enforces timeout/output bounds, and validates the complete JSONL result. It does not require Tesseract or trained-data files. Empty pages are retained. The complete set of pages, document completion metadata, and job completion are committed in one database transaction only after validation; failures leave a previous page set intact.
+
+Jobs use a single row per document with queued/processing/completed/failed status, an attempt count, and a worker lease. On worker crash, an expired lease is requeued while attempts remain; at the limit the job and document fail with `worker_interrupted`. Ordinary parser failures are marked failed and require an explicit API retry; there is no automatic parser-error retry loop. `SIGINT`/`SIGTERM` stops polling and allows the current bounded parser invocation to finish. Abrupt termination is recovered after lease expiry. Run `alembic upgrade head` before starting either the API or worker; startup never creates tables or migrates automatically.
+
 ## Private file storage and consistency
 
 The configured storage root is created as a private directory (`0700`); files are created with `0600` permissions and generated UUID-hex storage keys. The original filename is metadata only and cannot select a storage path. Uploads are hashed and written in bounded chunks to an exclusive temporary file, flushed, and atomically published without replacing an existing key. No database row is created if storage finalization fails.
@@ -135,11 +155,11 @@ After publication, Texoryn inserts the document row in its own SQLite transactio
 
 ## Current limitations
 
-- No PDF parsing, task queue, search, embeddings, LLM/RAG, authorization, or user interface.
+- No OCR, search, embeddings, LLM/RAG, authorization, or user interface.
 - PDF validation is limited to extension, media type, non-empty content, and a basic signature check; it is not structural validation or malware scanning.
 - Database schema changes require explicit Alembic migrations. SQLite is the current single-instance local-first choice; multi-process/high-concurrency deployment and database backup/restore procedures remain unvalidated.
-- The parser adapter is not yet connected to uploaded documents or persisted processing status.
-- OCR and Tesseract are not used; the local trained-data bundle lacks French data, and `auto` OCR requires Arabic, French, and English data.
+- The worker is a local single-host design, not a distributed queue. SQLite write contention, multi-host operation, and production throughput have not been benchmarked.
+- OCR and Tesseract are not used. The local trained-data bundle lacks French data, and the parser's `auto` OCR mode requires Arabic, French, and English models. OCR remains disabled independently of healthy text-layer extraction.
 - The adapter enforces a POSIX process-group cleanup boundary; on non-POSIX platforms it can terminate only the direct parser child.
-- The Rust integration contract is documented in `docs/integrations/rust-pdf-parser.md`; the parser source is in the separate `../pdf-text-parser/` repository and must not be copied into this repository.
+- The Rust integration contract is documented in `docs/integrations/rust-pdf-parser.md`; the parser source is in the separate `../pdf-text-parser/` repository and must not be copied into this repository. Bundled PDFium currently targets Linux x86-64; this integration does not establish production PDFium approval or redistribution rights.
 - Project license remains undecided. No license file is included.

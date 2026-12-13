@@ -2,7 +2,7 @@
 
 ## Current implementation status
 
-Phase 0 repository setup is complete. Tasks A2 and A3 established the FastAPI foundation and independently tested Rust parser adapter. Task A4 added SQLite document/page persistence and Alembic migrations. Task A5 added PDF upload, private file storage, and document metadata endpoints. Parsing, background processing, retrieval, and the user interface remain unimplemented.
+Phase 0 repository setup is complete. Tasks A2 and A3 established the FastAPI foundation and Rust parser adapter. Task A4 added SQLite document/page persistence and Alembic migrations. Task A5 added PDF upload and private storage. Task A6 added a durable SQLite processing queue, a separate worker process, Rust parser execution, and atomic page persistence. OCR, retrieval, RAG, and the user interface remain unimplemented.
 
 ## Phase 0: repository setup
 
@@ -36,7 +36,7 @@ Proposed Phase 0 layout:
 
 ## Phase 1: application foundation and Rust parser adapter
 
-Status: foundation, parser adapter, and upload API implemented; runtime health probes and parser-to-document processing integration remain pending.
+Status: foundation, parser adapter, upload API, and text-layer ingestion workflow implemented.
 
 Completed:
 
@@ -52,7 +52,7 @@ Still required in this phase:
 - Establish and verify the external parser artifact identity and digest for deployable environments.
 - Add deployment packaging only after the parser/PDFium artifact and licensing gates are resolved.
 
-The adapter currently validates a fake executable contract, not a real parser/PDFium runtime. Uploaded PDFs are stored and represented as `UPLOADED` documents, but no route or worker invokes the parser, and no user-facing processing status exists.
+The adapter contract is tested using fake executables, not a real parser/PDFium runtime. The user-facing process route and worker are implemented, but actual runtime/artifact verification remains a deployment gate. Text-layer and OCR health are not conflated: OCR is disabled and no OCR health claim is made.
 
 ## Future OCR recovery work
 
@@ -74,7 +74,7 @@ Until resolved:
 
 ## Phase 2: database foundation and document intake
 
-Status: database schema, migrations, transaction services, upload API, and local file storage implemented; parser ingestion remains pending.
+Status: database schema, migrations, transaction services, upload API, private storage, durable processing jobs, and local Rust-parser worker implemented.
 
 Completed:
 
@@ -87,12 +87,17 @@ Completed:
 - Added multipart PDF upload with bounded byte counting, basic signature/media-type/extension validation, SHA-256 calculation, and `UPLOADED` metadata.
 - Added private generated-key local storage, compensating cleanup on database failures, safe metadata/list/detail/delete endpoints, and deletion rollback using a private tombstone.
 - Documented that signature checks are not structural validation and that filesystem/database operations have a residual crash-consistency window.
+- Added one durable processing job per document with transactional enqueue/claim, worker leases, stale-claim recovery, bounded attempts, safe error codes, and cascading deletion.
+- Added `POST /api/v1/documents/{id}/process`; queued/processing requests are idempotent, completed documents are not silently reprocessed, and failed documents can be explicitly retried while attempts remain.
+- Added the independent `texoryn-app worker` process. It resolves the stored PDF through private storage and calls the existing Rust parser adapter with OCR disabled and explicit PDFium configuration.
+- Persisted all validated pages, document completion metadata, and job completion in one transaction. Empty pages are retained; failed replacement transactions preserve earlier page rows.
 
 Still required:
 
 - Define ownership if/when authentication is introduced; do not globally deduplicate identical checksums without an ownership scope.
-- Add ARQ and Redis background processing.
-- Connect the existing Rust parser adapter to processing and persist parser results through the page service.
+- Benchmark SQLite write contention and worker throughput on representative local workloads.
+- Establish approved parser/PDFium artifact identity, platform support, license and redistribution review before deployment.
+- Implement OCR only as a separate task after its runtime and trained-data gates are resolved.
 
 Acceptance criteria:
 
@@ -162,4 +167,4 @@ Objectives:
 
 ## Next implementation approval point
 
-The next implementation task should integrate the existing Rust parser adapter with uploaded documents and persist page records through the existing services. Keep the Rust parser as Texoryn's default PDF extraction provider; do not begin OCR recovery, background jobs, or deployment packaging without their own scoped approval.
+The A6 text-layer ingestion scope is implemented. The next task should be separately approved and should choose among deployment artifact/runtime verification, independent health probes, or OCR recovery. Keep the Rust parser as Texoryn's default PDF extraction provider. OCR recovery must verify PNG rendering on the approved runtime and resolve French data availability; `auto` requires Arabic, French, and English models. It must not be enabled by this text-layer worker.

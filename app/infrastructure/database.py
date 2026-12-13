@@ -16,7 +16,7 @@ def create_database_engine(database_path: Path) -> Engine:
 
     engine = create_engine(
         URL.create("sqlite", database=str(path)),
-        connect_args={"check_same_thread": False},
+        connect_args={"check_same_thread": False, "timeout": 30},
         pool_pre_ping=True,
     )
 
