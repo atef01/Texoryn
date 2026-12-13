@@ -22,17 +22,20 @@ def test_loads_settings_from_environment(monkeypatch: pytest.MonkeyPatch, tmp_pa
     monkeypatch.setenv("TEXORYN_HOST", "0.0.0.0")
     monkeypatch.setenv("TEXORYN_PORT", "8123")
     monkeypatch.setenv("TEXORYN_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("TEXORYN_DATABASE_PATH", str(tmp_path / "data" / "app.sqlite3"))
     settings = Settings(_env_file=None)
     assert settings.environment == "test"
     assert settings.host == "0.0.0.0"
     assert settings.port == 8123
     assert settings.document_storage_dir == tmp_path / "data" / "documents"
+    assert settings.database_path == tmp_path / "data" / "app.sqlite3"
 
 
 def test_development_can_start_without_parser_runtime(tmp_path: Path) -> None:
     settings = Settings(environment="development", data_dir=tmp_path)
     assert settings.parser_executable is None
     assert settings.pdfium_dir is None
+    assert settings.database_path == tmp_path / "texoryn.sqlite3"
     assert settings.api_docs_enabled
 
 
@@ -55,6 +58,7 @@ def test_production_requires_explicit_parser_runtime(tmp_path: Path) -> None:
         {"max_upload_size_bytes": 0},
         {"parser_timeout_seconds": 0},
         {"data_dir": Path("relative-data")},
+        {"database_path": Path("relative.sqlite3")},
     ],
 )
 def test_rejects_invalid_settings(overrides: dict[str, object]) -> None:

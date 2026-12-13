@@ -2,7 +2,7 @@
 
 ## Current implementation status
 
-Phase 0 repository setup is complete. Tasks A2 and A3 established the FastAPI foundation and an independently tested Rust parser adapter. The adapter is not yet connected to an upload or persisted document workflow. Persistence, ingestion, retrieval, and the user interface remain unimplemented.
+Phase 0 repository setup is complete. Tasks A2 and A3 established the FastAPI foundation and independently tested Rust parser adapter. Task A4 added SQLite document/page persistence and Alembic migrations. The adapter is not yet connected to an upload workflow; ingestion, retrieval, and the user interface remain unimplemented.
 
 ## Phase 0: repository setup
 
@@ -52,7 +52,7 @@ Still required in this phase:
 - Establish and verify the external parser artifact identity and digest for deployable environments.
 - Add deployment packaging only after the parser/PDFium artifact and licensing gates are resolved.
 
-The adapter currently validates a fake executable contract, not a real parser/PDFium runtime. It can be called with a local PDF path, but no HTTP route, upload flow, database record, or user-facing processing status exists yet.
+The adapter currently validates a fake executable contract, not a real parser/PDFium runtime. It can be called with a local PDF path, but no HTTP route, upload flow, or user-facing processing status exists yet. The document/page services are implemented but are not connected to the adapter or API.
 
 ## Future OCR recovery work
 
@@ -72,23 +72,32 @@ Until resolved:
 - French OCR cannot rely on `tessdata_best/fra.traineddata`.
 - OCR recovery must not alter or rebuild `pdf-text-parser/` as part of the application implementation.
 
-## Phase 2: persistence and document ingestion
+## Phase 2: database foundation and document ingestion
 
-Objectives:
+Status: database schema, migrations, and transaction services implemented; upload and ingestion remain pending.
 
-- Add PostgreSQL and Alembic.
-- Add document, document page, ingestion run, and error persistence.
-- Implement document fingerprinting and duplicate detection.
+Completed:
+
+- Selected local-first SQLite with SQLAlchemy 2.x; PostgreSQL-specific infrastructure is deferred because no immediate requirement is established.
+- Added Alembic migrations for documents and extracted pages.
+- Added document lifecycle, safe error codes, page-level persistence, explicit status transitions, pagination, atomic page replacement, and cascading deletion.
+- Added an FTS5 page-text index maintained transactionally by SQLite triggers; search queries and APIs remain out of scope.
+- Added migration upgrade/downgrade and isolated-database tests.
+- Application startup opens and disposes the database connection but does not create schema objects or apply migrations.
+
+Still required:
+
+- Define ownership if/when authentication is introduced; do not globally deduplicate identical checksums without an ownership scope.
 - Implement upload validation and local storage.
 - Add ARQ and Redis background processing.
-- Process parser output without coupling core ingestion to a subprocess implementation.
+- Connect the existing Rust parser adapter to processing and persist parser results through the page service.
 
 Acceptance criteria:
 
-- Upload creates a persistent document record.
+- A valid upload creates a document record and generated storage key without persisting user-provided paths.
 - Reprocessing is reproducible and explicitly tracked.
-- Deleting a document removes indexed and persisted document data.
-- Parser or worker failures leave actionable status and errors.
+- Deleting a document removes persisted page data.
+- Parser or worker failures leave actionable status and safe error codes.
 
 ## Phase 3: chunking and embeddings
 
@@ -97,14 +106,14 @@ Objectives:
 - Add page-aware chunking.
 - Store parser, page, text, chunk position, and source metadata.
 - Add SentenceTransformers/BGE-M3 embedding provider.
-- Add pgvector storage and a vector abstraction.
+- Evaluate a local vector-storage option and choose the database backend before implementing vector queries; do not presume PostgreSQL/pgvector.
 - Record embedding model and dimensions to prevent silent incompatibility.
 
 Acceptance criteria:
 
 - Chunk results remain traceable to document and 1-based page.
 - Configuration changes do not silently migrate existing embeddings.
-- Vector search returns real persisted chunks.
+- Vector search returns real persisted chunks using the explicitly approved storage backend.
 
 ## Phase 4: retrieval and grounded RAG
 
@@ -129,7 +138,8 @@ Objectives:
 
 - Add the selected web frontend.
 - Add document library, upload, reprocessing, deletion, chat, and citation navigation.
-- Add Docker Compose for PostgreSQL, pgvector, Redis, ARQ, backend, and optional frontend.
+- Add deployment packaging for the approved database and backend; add Redis/ARQ only if durable background processing requires it.
+- Keep SQLite as the initial local-first runtime unless a measured requirement approves a backend change.
 - Add optional Ollama integration only when enabled.
 
 Acceptance criteria:
@@ -150,4 +160,4 @@ Objectives:
 
 ## Next implementation approval point
 
-The next implementation task should define upload and document-record behavior before connecting the adapter to an API route. Keep the existing adapter as the default Rust PDF extraction provider; do not begin OCR recovery, persistence, or deployment packaging without their own scoped approval.
+The next implementation task should define and implement secure upload validation/storage, then connect it to the existing document services and Rust adapter. Keep the existing adapter as the default Rust PDF extraction provider; do not begin OCR recovery, background jobs, or deployment packaging without their own scoped approval.

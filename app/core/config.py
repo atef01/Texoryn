@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     log_level: LogLevel = "INFO"
     data_dir: Path = Field(default_factory=lambda: Path.home() / ".local" / "share" / "texoryn")
     document_storage_dir: Path | None = None
+    database_path: Path | None = None
     max_upload_size_bytes: int = Field(default=25 * 1024 * 1024, gt=0)
     parser_executable: Path | None = None
     pdfium_dir: Path | None = None
@@ -39,6 +40,7 @@ class Settings(BaseSettings):
     @field_validator(
         "data_dir",
         "document_storage_dir",
+        "database_path",
         "parser_executable",
         "pdfium_dir",
         mode="before",
@@ -56,6 +58,8 @@ class Settings(BaseSettings):
     def validate_runtime_configuration(self) -> "Settings":
         if self.document_storage_dir is None:
             self.document_storage_dir = self.data_dir / "documents"
+        if self.database_path is None:
+            self.database_path = self.data_dir / "texoryn.sqlite3"
 
         if self.parser_executable is not None:
             if not self.parser_executable.is_file():

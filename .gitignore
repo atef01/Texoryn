@@ -21,7 +21,7 @@ build/
 # Uploaded and generated data
 uploads/
 data/
-storage/
+/storage/
 *.pdf
 *.jsonl
 *.tmp

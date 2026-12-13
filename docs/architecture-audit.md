@@ -209,3 +209,31 @@ texoryn-app/
 ```
 
 The Rust project remains outside `texoryn-app/` and must not be copied into Python source, moved, rebuilt, or edited. Documentation should record the external parser location and the exact binary/runtime artifact used for integration.
+
+## Task A4 update: database foundation
+
+**Status:** Implemented in `texoryn-app/`; this update supersedes earlier database recommendations where they conflict.
+
+### Database choice
+
+The earlier architecture and roadmap listed PostgreSQL for a future full-text/vector-search deployment, but they did not establish a current need for concurrent writers, remote database operations, or PostgreSQL-specific features. Texoryn is presently a local-first, single-instance application with no user/tenant model, so this foundation uses SQLite with SQLAlchemy 2.x and Alembic. It adds no PostgreSQL driver or service. Revisit the backend if multi-instance processing, higher write concurrency, or a concrete vector/search requirement is approved.
+
+### Schema and state lifecycle
+
+- `documents` stores a 32-character UUID identifier, original display filename, generated opaque storage key, content type, size, SHA-256, status, language, optional extractor/page count, created/updated/processed timestamps, and a constrained safe `error_code`.
+- `document_pages` stores one row per page, including empty pages, with raw text, normalized text, language, extractor, and creation time. Page numbers begin at 1; `(document_id, page_number)` is unique; the document foreign key cascades on delete.
+- SHA-256 has no uniqueness constraint. Until ownership is designed, distinct documents with identical content are allowed rather than globally deduplicated.
+- Status values are `uploaded`, `queued`, `processing`, `completed`, and `failed`. Supported transitions are `uploaded -> queued|processing|failed`, `queued -> processing|failed`, `processing -> queued|failed`, and `completed|failed -> queued`. Completion is only possible through the page-save service.
+- Error fields hold safe identifiers such as `parser_output_invalid`; raw exception messages and runtime paths are not persisted. No user/tenant ownership or authorization is modeled.
+
+### Transactions and migrations
+
+Persistence services use a separate SQLAlchemy session and transaction for each operation. Page replacement, document page-count/extractor updates, and transition to `completed` happen atomically. If page insertion fails during reprocessing, the previous page set remains intact and the document stays non-completed.
+
+`TEXORYN_DATABASE_PATH` configures the absolute SQLite file; by default it is `<TEXORYN_DATA_DIR>/texoryn.sqlite3`. FastAPI lifespan opens/checks the database connection and disposes the engine at shutdown. Startup does **not** create tables or apply migrations. Operators must run `alembic upgrade head` explicitly. Alembic upgrade/downgrade is tested against isolated SQLite files.
+
+Indexes support document status/list lookup and page lookup by document/page number and language. An FTS5 external-content index tracks `text` and `text_norm` through insert/update/delete triggers, including cascading document deletion. It is an index only: no search query service or API exists. SQLite builds used for migrations must include FTS5.
+
+### Remaining limitations
+
+There are no upload endpoints or file writes, worker jobs, search/RAG features, authentication, user ownership, or multi-tenant isolation. SQLite multi-process/high-concurrency behavior, backup/restore, and production migration operations have not been validated. Document/page services persist metadata and extracted text only; they do not call the Rust parser.

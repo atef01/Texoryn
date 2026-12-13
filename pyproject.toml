@@ -6,8 +6,10 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "License not yet established" }
 dependencies = [
+    "alembic>=1.14,<2",
     "fastapi>=0.115,<1",
     "pydantic-settings>=2.7,<3",
+    "sqlalchemy>=2.0,<3",
     "uvicorn>=0.34,<1",
 ]
 

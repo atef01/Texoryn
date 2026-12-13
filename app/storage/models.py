@@ -1,0 +1,168 @@
+"""SQLAlchemy document and extracted-page schema."""
+
+from datetime import UTC, datetime
+from uuid import uuid4
+
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    TypeDecorator,
+    UniqueConstraint,
+)
+from sqlalchemy.engine import Dialect
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class UTCDateTime(TypeDecorator[datetime]):
+    """Persist UTC instants and return timezone-aware values with SQLite."""
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value: datetime | None, dialect: Dialect) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("timestamps must be timezone-aware")
+        utc_value = value.astimezone(UTC)
+        return utc_value.replace(tzinfo=None) if dialect.name == "sqlite" else utc_value
+
+    def process_result_value(self, value: datetime | None, _dialect: Dialect) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
+
+
+class Base(DeclarativeBase):
+    """Base metadata for application persistence and Alembic migrations."""
+
+
+class Document(Base):
+    __tablename__ = "documents"
+    __table_args__ = (
+        CheckConstraint("length(id) = 32", name="ck_documents_id_uuid_hex"),
+        CheckConstraint("file_size > 0", name="ck_documents_file_size_positive"),
+        CheckConstraint("length(sha256) = 64", name="ck_documents_sha256_length"),
+        CheckConstraint(
+            "sha256 NOT GLOB '*[^0-9a-f]*'",
+            name="ck_documents_sha256_hex",
+        ),
+        CheckConstraint(
+            "length(storage_key) = 32 AND storage_key NOT GLOB '*[^0-9a-f]*'",
+            name="ck_documents_storage_key",
+        ),
+        CheckConstraint(
+            "page_count IS NULL OR page_count > 0",
+            name="ck_documents_page_count_positive",
+        ),
+        CheckConstraint(
+            "status IN ('uploaded', 'queued', 'processing', 'completed', 'failed')",
+            name="ck_documents_status",
+        ),
+        CheckConstraint(
+            "language IN ('ar', 'fr', 'en', 'auto')",
+            name="ck_documents_language",
+        ),
+        CheckConstraint(
+            "extractor IS NULL OR extractor IN ('text_layer', 'ocr', 'mixed')",
+            name="ck_documents_extractor",
+        ),
+        CheckConstraint(
+            "(status = 'failed' AND error_code IS NOT NULL) "
+            "OR (status != 'failed' AND error_code IS NULL)",
+            name="ck_documents_error_code_status",
+        ),
+        CheckConstraint(
+            "status != 'completed' OR "
+            "(page_count IS NOT NULL AND extractor IS NOT NULL AND processed_at IS NOT NULL)",
+            name="ck_documents_completed_metadata",
+        ),
+        Index("ix_documents_status_created", "status", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(
+        String(32),
+        primary_key=True,
+        default=lambda: uuid4().hex,
+    )
+    original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    storage_key: Mapped[str] = mapped_column(
+        String(32),
+        unique=True,
+        nullable=False,
+        default=lambda: uuid4().hex,
+    )
+    content_type: Mapped[str] = mapped_column(String(127), nullable=False)
+    file_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="uploaded")
+    page_count: Mapped[int | None] = mapped_column(Integer)
+    language: Mapped[str] = mapped_column(String(8), nullable=False, default="auto")
+    extractor: Mapped[str | None] = mapped_column(String(16))
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+    processed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    error_code: Mapped[str | None] = mapped_column(String(100))
+
+
+class DocumentPage(Base):
+    __tablename__ = "document_pages"
+    __table_args__ = (
+        CheckConstraint("length(id) = 32", name="ck_document_pages_id_uuid_hex"),
+        CheckConstraint("page_number >= 1", name="ck_document_pages_page_number"),
+        CheckConstraint(
+            "language IN ('ar', 'fr', 'en', 'auto')",
+            name="ck_document_pages_language",
+        ),
+        CheckConstraint(
+            "extractor IN ('text_layer', 'ocr')",
+            name="ck_document_pages_extractor",
+        ),
+        UniqueConstraint(
+            "document_id",
+            "page_number",
+            name="uq_document_pages_document_page",
+        ),
+        Index("ix_document_pages_document_language", "document_id", "language"),
+    )
+
+    id: Mapped[str] = mapped_column(
+        String(32),
+        primary_key=True,
+        default=lambda: uuid4().hex,
+    )
+    document_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("documents.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    page_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    text_norm: Mapped[str] = mapped_column(Text, nullable=False)
+    language: Mapped[str] = mapped_column(String(8), nullable=False)
+    extractor: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+    )
