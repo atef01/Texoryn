@@ -1,0 +1,76 @@
+"""Configuration validation tests."""
+
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from app.core.config import Settings
+
+
+def _runtime_paths(tmp_path: Path) -> dict[str, Path]:
+    parser = tmp_path / "texoryn-parser"
+    parser.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    parser.chmod(0o755)
+    pdfium_dir = tmp_path / "pdfium"
+    pdfium_dir.mkdir()
+    return {"parser_executable": parser, "pdfium_dir": pdfium_dir}
+
+
+def test_loads_settings_from_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("TEXORYN_ENVIRONMENT", "test")
+    monkeypatch.setenv("TEXORYN_HOST", "0.0.0.0")
+    monkeypatch.setenv("TEXORYN_PORT", "8123")
+    monkeypatch.setenv("TEXORYN_DATA_DIR", str(tmp_path / "data"))
+    settings = Settings(_env_file=None)
+    assert settings.environment == "test"
+    assert settings.host == "0.0.0.0"
+    assert settings.port == 8123
+    assert settings.document_storage_dir == tmp_path / "data" / "documents"
+
+
+def test_development_can_start_without_parser_runtime(tmp_path: Path) -> None:
+    settings = Settings(environment="development", data_dir=tmp_path)
+    assert settings.parser_executable is None
+    assert settings.pdfium_dir is None
+    assert settings.api_docs_enabled
+
+
+def test_production_requires_explicit_parser_runtime(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match="production requires explicit configuration"):
+        Settings(environment="production", data_dir=tmp_path)
+
+    settings = Settings(
+        environment="production",
+        data_dir=tmp_path,
+        **_runtime_paths(tmp_path),
+    )
+    assert not settings.api_docs_enabled
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"port": 0},
+        {"max_upload_size_bytes": 0},
+        {"parser_timeout_seconds": 0},
+        {"data_dir": Path("relative-data")},
+    ],
+)
+def test_rejects_invalid_settings(overrides: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        Settings(**overrides)
+
+
+def test_rejects_invalid_explicit_pdfium_directory(tmp_path: Path) -> None:
+    not_a_directory = tmp_path / "pdfium-file"
+    not_a_directory.write_text("not a directory", encoding="utf-8")
+    with pytest.raises(ValidationError, match="PDFium path must be an existing directory"):
+        Settings(pdfium_dir=not_a_directory)
+
+
+def test_rejects_non_executable_parser(tmp_path: Path) -> None:
+    parser = tmp_path / "parser"
+    parser.write_text("not executable", encoding="utf-8")
+    with pytest.raises(ValidationError, match="must be executable"):
+        Settings(parser_executable=parser, pdfium_dir=tmp_path)

@@ -1,0 +1,211 @@
+# Texoryn Architecture and Integration Audit
+
+> Historical Phase 0 snapshot, written before `texoryn-app/` was initialized. For the current application foundation see `README.md`; for the current Rust CLI contract see `integrations/rust-pdf-parser.md`.
+
+## Audit scope and repository state
+
+The audited workspace root is `/home/atef/Desktop/jort-parser/texoryn`. It contains only the existing `pdf-text-parser` project. No `.git` directory exists in the workspace or parser project, so there is currently no Texoryn source repository or committed baseline.
+
+The recommended repository layout is separate sibling repositories:
+
+```text
+<workspace>/
+  pdf-text-parser/  # existing Rust project; preserved unchanged
+  texoryn-app/      # new Texoryn Python application and documentation
+```
+
+`texoryn-app/` should have its own Git repository and should consume a documented `pdf-text-parser` release artifact or pinned source revision. Texoryn must not copy, move, rebuild, replace, or edit the Rust project. The current audit does not propose or require a Git submodule.
+
+Repository contents observed:
+
+- `pdf-text-parser/Cargo.toml`
+- `pdf-text-parser/Cargo.lock`
+- `pdf-text-parser/README.md`
+- `pdf-text-parser/src/main.rs`
+- `pdf-text-parser/pdfium/`
+- `pdf-text-parser/tessdata_best/`
+- `pdf-text-parser/target/`
+- `pdf-text-parser/.texoryn-cache/`
+
+Generated Rust build output, the OCR cache, and bundled runtime assets are not a Git-managed project in the current environment.
+
+## Existing parser implementation
+
+The parser is a Rust binary named `texoryn` with package version `0.1.0` and Rust edition 2021. Its direct dependencies are `pdfium-render 0.8`, `serde 1`, and `serde_json 1`.
+
+It performs PDFium text-layer extraction for every page, optionally invokes Tesseract for OCR, normalizes text, writes one JSON record per page as JSONL, and can additionally write plain text. It deliberately does not implement JORT-specific parsing, entity extraction, or document classification.
+
+The built release binary exists at `pdf-text-parser/target/release/texoryn`. It is a Linux x86-64 executable and is currently 5.14 MB. The binary loads PDFium dynamically rather than linking it as an ELF dependency, so PDFium must be supplied through `--pdfium-dir` or the system loader.
+
+## Actual CLI contract
+
+The executable expects the PDF path as the first positional argument.
+
+| Option | Values/default | Behavior |
+|---|---|---|
+| PDF path | required positional | Must point to an existing file |
+| `--out PATH` | `<pdf-stem>.jsonl` | Writes JSONL atomically through a `.jsonl.tmp` file |
+| `--txt-out PATH` | none | Writes optional plain text with page separators |
+| `--lang ar\|fr\|auto` | `auto` | Selects OCR language and/or document language metadata |
+| `--ocr auto\|always\|never` | `auto` | OCR pages with less than 20 trimmed text characters, always OCR, or never OCR |
+| `--dpi N` | `300` | Controls OCR page render DPI |
+| `--tessdata DIR` | none | Passes Tesseract trained-data directory |
+| `--pdfium-dir DIR` | none | Directory containing the platform PDFium library |
+| `--cache DIR` | `.texoryn-cache` | OCR cache directory |
+| `--keep-cache` | false | Retains successful OCR cache entries |
+
+Unknown options, missing option values, invalid DPI, invalid language, invalid OCR mode, and missing PDFs return an error exit status. Successful progress and completion messages are emitted on stderr; JSONL and optional plain text are files.
+
+## Actual JSONL contract
+
+Each line is an independent JSON object with these keys:
+
+```json
+{
+  "source_filename": "string",
+  "source_path": "string",
+  "page": 1,
+  "page_count": 1,
+  "language": "ar|fr|auto",
+  "extractor": "text_layer|ocr",
+  "ocr": true,
+  "ocr_confidence": null,
+  "text": "string",
+  "text_norm": "string"
+}
+```
+
+Observed facts:
+
+- `page` is 1-based.
+- `page_count` is the PDFium page count.
+- `source_filename` is the basename.
+- `source_path` is the path passed to the binary.
+- `text` preserves line breaks from the PDFium text layer or OCR result.
+- `text_norm` trims each line, removes empty lines, and joins remaining lines with spaces.
+- `ocr_confidence` is always `null` in the current implementation; Tesseract output is not parsed for confidence.
+- `ocr` is the boolean inverse of whether `extractor` is `text_layer`.
+- A PDF page can produce a record even if extracted text is empty.
+
+## Runtime and cache findings
+
+- Text-layer extraction and OCR are independent capabilities and must have independent health status.
+- Tesseract is required only when OCR is attempted.
+- The local system has Tesseract `ara`, `eng`, `fra`, and `osd` languages.
+- The bundled `tessdata_best` directory currently contains only `ara.traineddata` and `eng.traineddata`; the README's expectation of French data is not met by the current assets.
+- `--lang auto` selects `ara+fra` for OCR. It therefore requires both Arabic and French trained data and is not healthy with the currently bundled tessdata directory alone.
+- The current release binary also has a PNG rendering failure before Tesseract runs. OCR may not be reported healthy or enabled until this is independently recovered.
+- PDFium is bundled at `pdfium/lib/libpdfium.so` and is licensed with PDFium and third-party license artifacts.
+- The bundled PDFium runtime currently targets Linux x86-64. Texoryn Docker deployment must use this compatible platform and must not claim cross-platform PDFium support.
+- OCR cache keys use the PDF content hash and a settings hash containing language, DPI, and tessdata path.
+- Cache entries are JSON serializations of `(text, confidence)` and are page-indexed.
+- The parser's default cache is process-working-directory-relative `.texoryn-cache`; Texoryn must override it with an isolated absolute container path.
+- Cache directories should be separate from uploaded PDFs, parser output, application source, database storage, and other documents.
+- Successful runs delete their cache entries unless `--keep-cache` is set.
+- Temporary OCR images are removed on success; temporary OCR pages and the output temp file are not cleaned by a dedicated signal-safe mechanism.
+
+## Integration risks
+
+1. **OCR PNG encoding:** the inspected OCR path saves the rendered page as PNG. In the current build, an OCR test failed with `UnsupportedError { format: Unknown, kind: Format(Name("Png")) }`. This is a parser-level blocker, not an application adapter implementation.
+2. **Bundled French data mismatch:** the parser can select French OCR, but the bundled tessdata directory lacks `fra.traineddata`.
+3. **Auto-language requirement:** `--lang auto` maps OCR to Tesseract `ara+fra`, requiring both data files. Both data files must exist and be probed before auto OCR is healthy.
+4. **Source path portability:** `source_path` reflects the path visible inside the parser process. A Docker-mounted upload path differs from the host path and must not become the database source identifier.
+5. **Cache portability:** cache entries include the tessdata path in the settings hash, while cache contents do not include an extraction contract version.
+6. **No structured stderr protocol:** success and progress are line-oriented stderr text; structured exit status and output files are the reliable integration boundary.
+7. **No PDF-level metadata:** the JSONL schema has no PDF title, author, checksum, parser version, or metadata fields. Texoryn storage must add these separately.
+8. **Text-only output:** there is no table, image, bounding-box, or coordinate information, so page-level citations are supported but exact region highlights are not.
+9. **Binary packaging:** PDFium is dynamically loaded and the bundled runtime is Linux x86-64. Docker packaging must include matching PDFium, Tesseract, trained data, and glibc assumptions.
+
+## Proposed Python adapter contract
+
+The Texoryn adapter should not expose the Rust implementation or raw JSON objects to the ingestion core.
+
+Recommended interfaces:
+
+```text
+ParserProvider.parse(request) -> ParsedDocument
+ParserProvider.health() -> ParserHealth
+```
+
+`ParsedDocument` should contain stable page records and normalized metadata:
+
+```text
+ParsedDocument
+  parser_name
+  parser_version
+  parser_options
+  source_filename
+  document_sha256
+  page_count
+  pages[]
+
+ParsedPage
+  page_number          # 1-based
+  text
+  normalized_text
+  language
+  extractor
+  used_ocr
+  ocr_confidence
+```
+
+The adapter should:
+
+1. Own subprocess execution, timeout handling, working directory, environment, JSONL decoding, and normalized models.
+2. Generate absolute, container-visible paths for input, output, cache, PDFium, Tesseract data, and optional text output.
+3. Invoke the preserved release binary with explicit parser options and no shell.
+4. Capture stdout and stderr with a timeout.
+5. Treat exit code zero plus a complete JSONL file as success.
+6. Parse and strictly validate the JSONL contract before normalization.
+7. Enforce exactly one record per page, 1-based page numbering, one consistent `page_count`, and strict field types.
+8. Enforce extractor/OCR consistency: `extractor == "ocr"` if and only if `ocr == true`; `extractor == "text_layer"` if and only if `ocr == false`.
+9. Validate `ocr_confidence` as null or a finite numeric value if the parser contract changes; reject other values.
+10. Replace parser `source_path` with the Texoryn document ID and checksum rather than storing the runtime path.
+11. Map parser errors to stable application exceptions.
+12. Report text-layer and OCR health separately.
+13. Disable Tesseract through `--ocr never` for verified text-only extraction.
+14. Use isolated cache and temporary directories outside persistent uploads.
+
+Strict JSONL validation is a Python adapter responsibility. It must reject blank lines, malformed UTF-8 or JSON, unknown JSON encodings, missing or extra required keys, incorrect scalar types, inconsistent page counts, duplicate or out-of-range page numbers, invalid extractor values, and extractor/OCR mismatches.
+
+## Proposed build and Docker integration
+
+For a standard Linux x86-64 deployment, package a prebuilt parser release and copy:
+
+- `target/release/texoryn`
+- `pdfium/lib/libpdfium.so`
+- PDFium license directory
+- `tessdata_best/`
+- Tesseract runtime and required shared libraries
+- `eng.traineddata` and approved `ara.traineddata` or `fra.traineddata` assets
+
+The parser must not rely on host-development absolute paths or working-directory-relative cache locations. Docker should copy or mount runtime data and configure explicit absolute paths for the binary, PDFium, tessdata, input/output files, and cache. The default deployment target is Linux x86-64; other architectures require a separately built and tested PDFium/runtime bundle.
+
+Cache isolation is mandatory: use one container-visible temporary cache root owned by Texoryn, never the parser source directory or a persistent document volume. Work files should be removed after successful or failed jobs. A separate parser container may mount only a dedicated job volume, but the initial implementation may share the runtime in the app container.
+
+## Changes needed to project structure
+
+Phase 0 may initialize only a sibling `texoryn-app/` repository. It must not initialize, move, or modify `pdf-text-parser/`. A likely layout is:
+
+```text
+texoryn-app/
+  app/
+    api/
+    core/
+    ingestion/
+    parsers/
+    embeddings/
+    llm/
+    retrieval/
+    storage/
+  tests/
+  docs/
+  docker/
+  pyproject.toml
+  Dockerfile
+  compose.yaml
+  .env.example
+  .gitignore
+```
+
+The Rust project remains outside `texoryn-app/` and must not be copied into Python source, moved, rebuilt, or edited. Documentation should record the external parser location and the exact binary/runtime artifact used for integration.

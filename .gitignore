@@ -1,0 +1,45 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Uploaded and generated data
+uploads/
+data/
+storage/
+*.pdf
+*.jsonl
+*.tmp
+
+# Databases and model artifacts
+*.db
+*.sqlite*
+pgdata/
+models/
+*.safetensors
+*.bin
+*.gguf
+
+# Rust parser build/cache assets
+pdf-text-parser/target/
+pdf-text-parser/.texoryn-cache/
+
+# IDE and operating system
+.vscode/
+.idea/
+.DS_Store
