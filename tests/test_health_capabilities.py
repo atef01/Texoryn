@@ -104,6 +104,25 @@ def test_readiness_checks_required_dependencies_not_optional_llm(tmp_path: Path)
     assert dependencies["llm"].configured is False
 
 
+def test_capabilities_report_selected_postgresql_provider_pair(tmp_path: Path) -> None:
+    settings = _settings(
+        tmp_path,
+        database_provider="postgresql",
+        database_url="postgresql://test@localhost/texoryn",
+        search_provider="postgresql_fts",
+    )
+    capabilities = asyncio.run(_system_status(settings).discover_capabilities())
+
+    assert capabilities["providers"]["database"] == {
+        "provider": "postgresql",
+        "configured": True,
+    }
+    assert capabilities["providers"]["search"] == {
+        "provider": "postgresql_fts",
+        "configured": True,
+    }
+
+
 def test_readiness_reports_required_dependency_failure_safely(tmp_path: Path) -> None:
     system = _system_status(
         _settings(tmp_path),

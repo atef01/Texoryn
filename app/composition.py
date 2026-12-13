@@ -8,7 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
-from app.infrastructure.database import SQLiteDatabase
+from app.infrastructure.database import create_database_provider
 from app.ingestion.queue import ProcessingQueue
 from app.ingestion.worker import DocumentWorker
 from app.llm.openai import OpenAIChatProvider
@@ -16,6 +16,8 @@ from app.llm.provider import LLMProvider
 from app.parsers.rust import RustParserAdapter
 from app.persistence.contracts import DatabaseProvider
 from app.retrieval.service import AnswerService
+from app.search.contracts import SearchProvider
+from app.search.postgresql import PostgreSQLSearchService
 from app.search.service import SearchService
 from app.services.documents import DocumentWorkflow
 from app.services.health import SystemStatusService
@@ -31,7 +33,7 @@ class ApiRuntime:
     engine: Engine
     sessions: sessionmaker[Session]
     processing_queue: ProcessingQueue
-    search_service: SearchService
+    search_service: SearchProvider
     document_workflow: DocumentWorkflow
     answer_service: AnswerService
     system_status: SystemStatusService
@@ -67,12 +69,12 @@ async def create_api_runtime(
     llm_provider: LLMProvider | None = None,
 ) -> ApiRuntime:
     """Construct the API dependency graph and release partial resources on failure."""
-    if settings.database_path is None:
+    if settings.database_provider == "sqlite" and settings.database_path is None:
         raise RuntimeError("database path is not configured")
     if settings.document_storage_dir is None:
         raise RuntimeError("document storage path is not configured")
 
-    database = SQLiteDatabase(settings)
+    database = create_database_provider(settings)
     engine = database.engine
     provider_client: httpx.AsyncClient | None = None
     try:
@@ -80,7 +82,11 @@ async def create_api_runtime(
         sessions = database.sessions
         document_repository = DocumentService(sessions)
         processing_queue = ProcessingQueue(sessions)
-        search_service = SearchService(sessions)
+        search_service = (
+            SearchService(sessions)
+            if settings.search_provider == "sqlite_fts"
+            else PostgreSQLSearchService(sessions)
+        )
         storage = LocalFileStorage(settings.document_storage_dir)
         parser = RustParserAdapter(settings)
         document_workflow = DocumentWorkflow(document_repository, storage)
@@ -141,14 +147,14 @@ async def create_api_runtime(
 
 def create_worker_runtime(settings: Settings) -> WorkerRuntime:
     """Construct the worker graph from the same settings used by the API."""
-    if settings.database_path is None:
+    if settings.database_provider == "sqlite" and settings.database_path is None:
         raise ValueError("database path is not configured")
     if settings.document_storage_dir is None:
         raise ValueError("document storage path is not configured")
     if settings.parser_executable is None or settings.pdfium_dir is None:
         raise ValueError("parser executable and PDFium directory are required")
 
-    database = SQLiteDatabase(settings)
+    database = create_database_provider(settings)
     engine = database.engine
     try:
         database.verify_processing_schema()

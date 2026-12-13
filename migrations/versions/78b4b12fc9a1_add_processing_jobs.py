@@ -17,6 +17,7 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
+    sqlite = op.get_bind().dialect.name == "sqlite"
     op.create_table(
         "processing_jobs",
         sa.Column("id", sa.String(length=32), nullable=False),
@@ -30,7 +31,10 @@ def upgrade() -> None:
         sa.Column("error_code", sa.String(length=100), nullable=True),
         sa.Column("lease_expires_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("worker_id", sa.String(length=32), nullable=True),
-        sa.CheckConstraint("length(id) = 32", name="ck_processing_jobs_id_uuid_hex"),
+        sa.CheckConstraint(
+            "length(id) = 32" if sqlite else "id ~ '^[0-9a-f]{32}$'",
+            name="ck_processing_jobs_id_uuid_hex",
+        ),
         sa.CheckConstraint(
             "status IN ('queued', 'processing', 'completed', 'failed')",
             name="ck_processing_jobs_status",

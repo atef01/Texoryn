@@ -22,12 +22,12 @@ Liveness remains:
 }
 ```
 
-Readiness checks the SQLite connection and the presence of the application
-tables needed by API operations, plus local storage accessibility. It does not
-require the parser, FTS5, OpenAI, or a worker process to be ready to serve
-basic API requests. A missing/unmigrated database schema makes readiness fail.
-The response contains statuses only for `database` and `storage`; it does not
-expose exception details.
+Readiness checks connectivity to the configured relational database and the
+presence of the application tables needed by API operations, plus local
+storage accessibility. It does not require the parser, the selected full-text
+search index, OpenAI, or a worker process to serve basic API requests. A
+missing/unmigrated schema makes readiness fail. The response contains statuses
+only for `database` and `storage`; it does not expose exception details.
 
 ```json
 {
@@ -58,8 +58,9 @@ Every dependency entry uses `provider`, `configured`, `status`, and a sanitized
 `message`. Status values are `healthy`, `unhealthy`, `not_configured`, and
 `not_applicable`. The detailed endpoint reports:
 
-- **Database (`sqlite`):** executes `SELECT 1` and checks for required
-  application tables using SQLite metadata. It makes no writes.
+- **Database (`sqlite` or `postgresql`):** executes `SELECT 1` and checks for
+  required application tables using that database's metadata. It makes no
+  writes and reports no connection details.
 - **Storage (`local`):** checks the configured directory or, if it does not
   yet exist, whether its nearest existing parent is an accessible directory
   from which it can be created. It does not create files, change permissions,
@@ -69,8 +70,9 @@ Every dependency entry uses `provider`, `configured`, `status`, and a sanitized
   shared library. It does not start a subprocess or parse a document. This
   verifies local asset presence, not successful loading or parser correctness.
 - **Search (`sqlite_fts`):** runs a parameterized FTS5 `MATCH` query that
-  returns at most one row ID. It does not return indexed content or modify the
-  index.
+  returns at most one row ID. **Search (`postgresql_fts`):** checks the native
+  text-search configuration, vector column, and GIN index with read-only
+  queries. Neither probe returns document content or modifies an index.
 - **Jobs (`database`):** queries the processing-job table with `LIMIT 0`. This
   confirms queue-schema availability only; it does not establish that a worker
   process is running.
@@ -130,9 +132,10 @@ provider identifiers:
 }
 ```
 
-The example assumes parser paths and OpenAI are not configured. Actual
-provider IDs are read from validated runtime settings, not selected by this
-endpoint.
+The example assumes SQLite and that parser paths/OpenAI are not configured.
+For PostgreSQL, the corresponding provider entries are `postgresql` and
+`postgresql_fts`. Actual provider IDs are read from validated runtime
+settings, not selected by this endpoint.
 
 Each capability has three independent meanings:
 
@@ -150,7 +153,8 @@ Document upload/deletion require database and storage health. Listing and
 retrieval require the database. Text extraction requires the parser assets.
 Background processing requires database, storage, parser, and queue health;
 it does not indicate whether a worker is alive. Full-text search requires the
-database and FTS5. Cited answers require database/search health and local
+database and selected search provider (SQLite FTS5 or PostgreSQL native
+full-text search). Cited answers require database/search health and local
 OpenAI configuration. Features marked unsupported are explicitly false in all
 three fields; this includes OCR, semantic/hybrid search, collections, and
 multi-user authentication.
@@ -158,10 +162,10 @@ multi-user authentication.
 ## Security and limitations
 
 Responses contain no secrets, environment values, absolute paths, document
-metadata, SQL details, or exception text. The endpoint performs no mutations
-and makes no network requests. LLM health cannot establish remote availability
-without contacting OpenAI; parser file checks cannot establish runtime ABI
-compatibility. The database-backed queue exposes no worker registry, so
-worker liveness remains outside this milestone. The Rust parser stays the
-default PDF extraction provider; no alternate provider or OCR recovery was
-added.
+metadata, SQL details, or exception text. Probes make no mutations; a selected
+PostgreSQL provider is contacted only for its configured database checks. LLM
+health cannot establish remote availability without contacting OpenAI; parser
+file checks cannot establish runtime ABI compatibility. The database-backed
+queue exposes no worker registry, so worker liveness remains outside this
+milestone. The Rust parser stays the default PDF extraction provider; OCR
+recovery was not added.

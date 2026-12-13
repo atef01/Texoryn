@@ -2,14 +2,17 @@
 
 ## Status and goals
 
-This document records the A9.1 design, A9.2 dependency-injection work, and
-A9.3 configuration implementation. It preserves A1–A8 defaults and contracts.
-Only providers marked **implemented** are currently available; the versioned
-configuration and `texoryn init` expose only those existing adapters.
+This document records the A9 provider architecture and its A10 PostgreSQL
+extension. SQLite remains the default and fully supported local option;
+PostgreSQL is an alternative relational provider paired with PostgreSQL
+native full-text search. Its five real-service integration tests passed
+against PostgreSQL 16.16; other versions remain unverified. See
+[`postgresql.md`](postgresql.md) for validation details.
 
 Design principles:
 
-- Keep SQLite as a fully working local option.
+- Keep SQLite as the default and fully working local option; PostgreSQL is an
+  explicit alternative, not a fallback.
 - Preserve the external Rust parser as the default and only current PDF parser.
 - Keep database state authoritative for documents and durable job lifecycle.
 - Keep OpenAI optional; application startup must never require AI credentials.
@@ -22,7 +25,7 @@ Design principles:
   them.
 - Do not couple provider choices to container choices.
 
-## Current component diagram
+## A1–A8 component diagram (SQLite baseline)
 
 ```text
                          +-----------------------------+
@@ -48,9 +51,9 @@ Design principles:
                      --ocr never
 ```
 
-The worker is a separate process and independently constructs its SQLite
-engine, session factory, local file storage, queue, and Rust parser adapter
-through `app/composition.py`. The API constructs the search/document services
+The worker is a separate process and independently constructs the configured
+database engine/session factory, local file storage, queue, and Rust parser
+adapter through `app/composition.py`. The API constructs the search/document services
 and optional LLM provider in its FastAPI lifespan. A9.2 adds application
 protocols for persistence, storage, parsing, search, and jobs; the LLM protocol
 was already present.
@@ -67,10 +70,10 @@ was already present.
        +-------------+-------------+--------------+-------------+
        |             |             |              |             |
        v             v             v              v             v
- Relational DB   Document store  PDF parser    Search index  LLM provider
- SQLite [now]    Local [now]     Rust [now]     FTS5 [now]   OpenAI [now]
- PostgreSQL      Object store    Compatible     other search Ollama/remote
- [future]        [future]        parsers [future][future]     [future]
+ Relational DB     Document store  PDF parser    Search index       LLM provider
+ SQLite [default]  Local [now]     Rust [default] SQLite FTS5       OpenAI [now]
+ PostgreSQL [A10]  Object store    Compatible     PostgreSQL native  Ollama/remote
+                                   parsers [future] FTS [A10]         [future]
        |             |             |              |
        +-------------+-------------+--------------+
                                    |
@@ -100,10 +103,10 @@ objects, subprocess output, or HTTP response types.
 
 | Contract | Minimum responsibility | Current implementation / notes |
 |---|---|---|
-| `DatabaseProvider` / database factory | Check connectivity and required worker schema; own process-level database cleanup. `DocumentRepository` exposes transactional document/page operations. Alembic remains explicit and separate. | `SQLiteDatabase` owns the SQLAlchemy engine/session factory. `DocumentService` implements `DocumentRepository`; its SQLAlchemy error details are translated to `PersistenceError`. No service receives the engine or session factory. |
+| `DatabaseProvider` / database factory | Check connectivity and required worker schema; own process-level database cleanup. `DocumentRepository` exposes transactional document/page operations. Alembic remains explicit and separate. | The shared factory selects `SQLiteDatabase` (default) or `PostgreSQLDatabase`. Both use existing SQLAlchemy models, service interfaces, engine/session lifecycle, and explicit Alembic migrations. |
 | `DocumentStorage` | Store an upload under an opaque key; resolve a worker-readable file; prepare/finalize/restore deletion or provide equivalent explicit compensation. | `LocalFileStorage` implements private local files and tombstone operations. Object storage must stage data to a private path for the existing parser and must not expose bucket/key internals through the API. |
 | `ParserProvider` | Accept a PDF path; return normalized page records and parser metadata; use safe parser error categories. | `RustParserAdapter` implements the protocol as the default adapter, unchanged in CLI/protocol behavior. Alternate parsers must normalize into the same `ParserResult` and pass equivalent tests. |
-| `SearchProvider` | Query completed-document pages with bounded filtering and pagination; return page references, safe snippet/text evidence, ranking and metadata under a stable contract. | `SearchService` implements the protocol with FTS5 SQL and current query/ranking semantics. Future backends may have different ranking and query capabilities. |
+| `SearchProvider` | Query completed-document pages with bounded filtering and pagination; return page references, safe snippet/text evidence, ranking and metadata under a stable contract. | `SearchService` uses SQLite FTS5; `PostgreSQLSearchService` uses `tsvector`, `websearch_to_tsquery`, GIN, `ts_rank_cd`, and `ts_headline`. Query behavior and ranking are not identical. |
 | `EmbeddingProvider` | Embed bounded text batches and expose stable provider/model identity, dimensions, and normalization behavior. | None exists. Persist model identity and dimension with vectors; do not silently mix model spaces. |
 | `VectorStore` | Upsert/delete/query vectors keyed to chunks, with source document/page metadata and bounded retrieval. | None exists. Qdrant, pgvector, and Chroma are future candidates, not current adapters. |
 | `LLMProvider` | Generate a bounded structured completion from explicit system/user inputs and output limits; return provider/model identifiers and safe typed errors. | Current `app/llm/provider.py:LLMProvider` and `OpenAIChatProvider` form the existing seam. Preserve explicit opt-in and current API behavior. |
@@ -186,10 +189,10 @@ English data.
 
 | Category | Current default and status | Future candidates, not implemented |
 |---|---|---|
-| Relational database | SQLite / SQLAlchemy / Alembic — **implemented** | PostgreSQL |
+| Relational database | SQLite / SQLAlchemy / Alembic — **implemented, default**; PostgreSQL / SQLAlchemy / Alembic — **A10 adapter; validation status in PostgreSQL guide** | None in this milestone |
 | PDF parser | External Rust parser — **implemented and default** | Compatible external parsers such as PyMuPDF, Docling, Marker |
 | Document storage | Private local filesystem — **implemented** | S3-compatible/object storage |
-| Search | SQLite FTS5 — **implemented** | PostgreSQL full-text or another search service |
+| Search | SQLite FTS5 — **implemented**; PostgreSQL native full-text — **A10 adapter; validation status in PostgreSQL guide** | External search services |
 | Vector database | None — **not implemented** | Qdrant, pgvector, Chroma |
 | Embeddings | None — **not implemented** | BGE-M3 and compatible models |
 | LLM | OpenAI Chat Completions — **implemented, opt-in** | Ollama, compatible remote providers |
@@ -203,13 +206,16 @@ default parser when optional parser adapters are later introduced.
 
 ## A9.3 versioned configuration and `texoryn init`
 
-Status: implemented for the currently supported adapters. The canonical
-reference, including every field, default, environment mapping and CLI
-invocation, is [`configuration.md`](configuration.md).
+Status: A9.3 implemented versioned configuration; A10 adds the PostgreSQL
+provider pair. The canonical reference, including fields, defaults,
+environment mapping and CLI invocation, is
+[`configuration.md`](configuration.md).
 
-The application accepts schema version 1 YAML only. Its provider identifiers
-are fixed to `sqlite`, `local`, `rust`, `sqlite_fts`, `database`, and optional
-`openai`; an absent/null LLM provider disables generation. API-only frontend
+The application accepts schema version 1 YAML only. Database/search pairs are
+`sqlite` + `sqlite_fts` (default) or `postgresql` + `postgresql_fts`; secrets
+are environment-only. Other provider identifiers remain limited to `local`,
+`rust`, `database`, and optional `openai`; an absent/null LLM provider disables
+generation. API-only frontend
 and direct Python orchestration are fixed behavior, not configurable providers.
 Unknown versions, providers, fields, duplicate keys and invalid values fail
 before the API or worker constructs resources.
@@ -239,8 +245,8 @@ This matrix describes architectural compatibility, not current support.
 |---|---|
 | SQLite + FTS5 + database-backed worker | Current working local profile. FTS5 must exist in the SQLite build. The queue and API/worker share one database file; use a single host and account for SQLite write contention. |
 | SQLite + external search service | Possible later, but introduces a second index and consistency/rebuild problem. SQL document state remains authoritative; indexing needs retries/reconciliation and must not silently replace current FTS behavior. |
-| PostgreSQL + FTS5 | Incompatible: FTS5 is SQLite-specific. PostgreSQL requires a separate search adapter/index and migrations; do not label it equivalent search. |
-| PostgreSQL + PostgreSQL full-text search | Possible future combination, but query syntax, tokenization, snippets, ranking, migration and API compatibility require deliberate mapping and integration tests. |
+| PostgreSQL + FTS5 | Invalid configuration: FTS5 is SQLite-specific. The application rejects this provider combination. |
+| PostgreSQL + PostgreSQL full-text search | A10 adapter pairing. Uses a `simple`-configuration `tsvector`, GIN index, `ts_rank_cd`, and `ts_headline`; query syntax, tokenization, snippets, and ranking differ from FTS5. Real-service validation and supported server versions are recorded in the PostgreSQL guide. |
 | PostgreSQL + pgvector | pgvector requires PostgreSQL plus the extension and compatible schema/migrations. It does not replace lexical search or the relational source of truth. |
 | SQLite + Qdrant or Chroma | Architecturally possible as a local DB plus separate vector service, but both must be kept consistent with SQL document/page lifecycle and embedding identity. Neither is currently implemented. |
 | Any database + RabbitMQ | Possible as a broker-assisted delivery design. SQL remains the job state source of truth; outbox, duplicate delivery, idempotency, retry, and recovery semantics are prerequisites. |
@@ -279,10 +285,18 @@ reset.
 
 - Keep Alembic as the versioned schema authority; migrations must be reviewed,
   tested from supported starting revisions, and run explicitly.
-- Treat SQLite-to-PostgreSQL as a separately approved export/import project,
-  not a connection-string change. Reconcile IDs, UTC/date behavior, checks,
-  uniqueness, foreign keys/cascades, transaction isolation, FTS structures,
-  and concurrent job claims.
+- PostgreSQL selection changes the active relational backend but does not
+  migrate existing SQLite data. SQLite-to-PostgreSQL export/import remains a
+  separate operation with row-count, checksum, lifecycle, backup, and rollback
+  verification.
+- Both providers use the same SQLAlchemy document/page/job models and
+  application services. PostgreSQL uses transactional row locking with
+  `FOR UPDATE SKIP LOCKED` for queue claims; SQLite retains its conditional
+  update behavior.
+- SQLite migration history keeps FTS5 tables/triggers. PostgreSQL migrations
+  create a `tsvector` column, its maintenance trigger, and GIN index. The
+  search index remains derived from committed page text; schema initialization
+  remains an explicit Alembic operation.
 - Preserve the source database until row counts, document/page/job references,
   checksums, and lifecycle invariants are verified in the target. Provide a
   backup and rollback plan before cutover.
@@ -291,10 +305,10 @@ reset.
 
 ### Search and vectors
 
-- The FTS5 index is derived from `document_pages` and is rebuilt using its
-  documented maintenance procedure. If another search provider is added,
-  define how index updates are retried and reconciled against committed page
-  records; keep the API's supported semantics explicit.
+- SQLite FTS5 and PostgreSQL `tsvector` indexes are derived from
+  `document_pages` and maintained transactionally by database triggers. Their
+  query syntax, tokenization, ranking, and snippets are intentionally not
+  identical; see [`postgresql.md`](postgresql.md).
 - Vector indexes are derived data. Record model/provider/revision, vector
   dimensions, chunking version, and source page identity. Re-embedding or
   changing dimensions creates a new index generation; do not mix vectors or
@@ -461,11 +475,11 @@ Frontend work remains a separate API-client milestone.
 
 | Interface | Location | Current adapter |
 |---|---|---|
-| `DatabaseProvider` | `app/persistence/contracts.py` | `SQLiteDatabase` in `app/infrastructure/database.py`; owns connection/application-schema checks and engine cleanup. |
+| `DatabaseProvider` | `app/persistence/contracts.py` | `SQLiteDatabase` (default) or `PostgreSQLDatabase` via the shared factory in `app/infrastructure/database.py`; each owns connection/schema checks and engine cleanup. |
 | `DocumentRepository`, `DocumentRecord`, `DocumentPageRecord` | `app/persistence/contracts.py` | `DocumentService` in `app/storage/documents.py`; SQLAlchemy transactions, document/page changes, and status invariants remain in this adapter. |
 | `DocumentStorage` | `app/storage/contracts.py` | `LocalFileStorage` in `app/storage/files.py`; includes a non-mutating accessibility probe; existing generated keys, permissions, atomic publication, path checks, tombstone/restore, and cleanup remain intact. |
 | `ParserProvider` | `app/parsers/contracts.py` | `RustParserAdapter` in `app/parsers/rust.py`; includes a local executable/PDFium check without launching the parser; extraction behavior remains unchanged. |
-| `SearchProvider`, `SearchPage`, `SearchResult` | `app/search/contracts.py` | `SearchService` in `app/search/service.py`; includes a read-only FTS5 probe; query parsing, completed-only filtering, BM25, snippets, filtering, and pagination are unchanged. |
+| `SearchProvider`, `SearchPage`, `SearchResult` | `app/search/contracts.py` | `SearchService` provides SQLite FTS5; `PostgreSQLSearchService` provides PostgreSQL native search. Both preserve the result contract and completed-only filtering; ranking/query differences are documented. |
 | `ProcessingJobProvider`, `ClaimedJob`, `JobSnapshot` | `app/ingestion/contracts.py` | `ProcessingQueue` in `app/ingestion/queue.py`; includes a read-only queue-schema probe; transactions, leases, retries, completion, failure, and stale-claim recovery are unchanged. |
 | `LLMProvider` | `app/llm/provider.py` | `OpenAIChatProvider` in `app/llm/openai.py`; explicit selection, timeout, token bounds, structured output, and safe errors remain unchanged. |
 
@@ -479,8 +493,8 @@ parser, or answer data model was introduced.
 
 - `create_api_runtime` and `create_worker_runtime` in `app/composition.py` are
   the composition roots for API and worker processes. Both use the same
-  `TEXORYN_*` settings and independently construct the current SQLite and
-  other concrete adapters.
+  `TEXORYN_*` settings and shared database factory, selecting SQLite or
+  PostgreSQL without exposing provider IDs to application services.
 - `SystemStatusService` is constructed in the existing API composition root
   using the same adapters as normal API operations. It runs bounded checks in
   worker threads and emits sanitized result messages; it has no infrastructure
@@ -505,8 +519,8 @@ parser, or answer data model was introduced.
 - API/business services receive repository, storage, parser, search, job, and
   LLM protocols rather than engine/session factories or provider-specific
   clients. The composition root passes a SQLAlchemy session factory only to
-  persistence adapters; SQLAlchemy queries and FTS5 expressions remain within
-  those concrete adapters.
+  persistence adapters; SQLAlchemy queries and database-specific search
+  expressions remain within those adapters.
 - `DocumentRecord` and `DocumentPageRecord` are structural protocols. The
   current SQLAlchemy repository returns its mapped objects, avoiding a second
   copy/conversion of A1–A8 data models; consumers depend only on the documented
@@ -515,13 +529,12 @@ parser, or answer data model was introduced.
   resource cleanup. Use-case-specific document operations live in
   `DocumentRepository`; a generic session/UoW abstraction would expose
   SQLAlchemy or duplicate the existing transaction operations.
-- `ProcessingQueue` remains a separate job contract, even though its SQLite
+- `ProcessingQueue` remains a separate job contract, even though its SQLAlchemy
   implementation calls the atomic page-persistence helper as part of the same
   transaction. This preserves current all-or-nothing page/document/job
   completion semantics.
-- The FTS5, SQLAlchemy, local storage, parser, and OpenAI implementations
-  remain the only adapters. No provider registry, alternate stack setting,
-  schema migration, dependency, external broker, or new API was added.
+- SQLite FTS5 and PostgreSQL native search remain database-specific adapters.
+  No provider registry, external broker, or new API was added.
 
 ### Testing and validation strategy
 
@@ -536,10 +549,34 @@ parser, or answer data model was introduced.
   upload/storage compensation, parser fixtures, worker leases/retries, FTS5,
   and fake-LLM RAG.
 
-## Recommendation
+## A10 PostgreSQL provider
 
-A9.1–A9.4 are complete. Keep SQLite, FTS5, local storage, Rust parsing,
-database-backed jobs, direct Python orchestration, API-only frontend, and
-optional OpenAI as the implemented stack. Defer PostgreSQL, brokers, object
-storage, vectors, alternate parsers, OCR recovery, and frontend frameworks
-until a concrete need and data/deployment plan exist.
+The A10 design keeps SQLite as the default and adds an explicit PostgreSQL
+database/search pair. API and worker composition share the same provider
+factory; SQLAlchemy models, document transactions, queue state machine, and
+application services remain shared. PostgreSQL uses psycopg 3, a pooled
+SQLAlchemy engine, a trigger-maintained `tsvector` built with the `simple`
+configuration, a GIN index, `ts_rank_cd`, `ts_headline`, and
+`FOR UPDATE SKIP LOCKED` queue claims.
+
+Connection details are exclusively supplied through
+`TEXORYN_DATABASE_URL`. Version-1 YAML stores only `database.provider:
+postgresql` and `search.provider: postgresql_fts`; invalid combinations fail
+before resource construction. PostgreSQL migrations retain the SQLite
+migration path and install only PostgreSQL-specific search objects when the
+active dialect is PostgreSQL. Existing SQLite databases are not migrated or
+copied automatically.
+`texoryn init` exposes both providers now that the PostgreSQL real-service
+integration suite has passed; SQLite remains the default.
+
+The PostgreSQL adapter deliberately does not claim FTS5 equivalence.
+PostgreSQL uses `simple` tokenization without Arabic morphology or French
+stemming, `ts_rank_cd` ranking, `ts_headline` snippets, and does not support
+the SQLite adapter's trailing-asterisk prefix query. The adapter rejects
+prefix syntax explicitly. See [`postgresql.md`](postgresql.md) for the
+PostgreSQL 16.16 validation status and remaining limits.
+
+SQLite remains the default. Local storage, Rust parsing, database-backed jobs,
+direct Python orchestration, API-only frontend, and optional OpenAI remain
+unchanged. OCR recovery, brokers, object storage, vectors, alternate parsers,
+and frontend frameworks remain out of scope.

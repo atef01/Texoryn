@@ -4,7 +4,10 @@
 
 Phase 0 repository setup is complete. Tasks A2 and A3 established the FastAPI foundation and Rust parser adapter. Task A4 added SQLite document/page persistence and Alembic migrations. Task A5 added PDF upload and private storage. Task A6 added a durable SQLite processing queue, a separate worker process, Rust parser execution, and atomic page persistence. Task A7 added SQLite FTS5 page-level search. Task A8 added stateless lexical RAG answers with validated page citations and an explicitly configured OpenAI provider. OCR, embeddings, semantic retrieval, authentication, conversation history, and the user interface remain unimplemented.
 
-Task A9.1 completed a documentation-only provider architecture audit and design in `docs/provider-architecture-audit.md` and `docs/provider-architecture.md`. It did not add provider interfaces or adapters to source code. SQLite, FTS5, the external Rust parser, local filesystem storage, database-backed jobs, direct Python RAG orchestration, API-only frontend, and optional OpenAI remain the only implemented choices; every future provider is unsupported until its adapter is implemented and tested.
+Task A9.1 completed a documentation-only provider architecture audit and
+design in `docs/provider-architecture-audit.md` and
+`docs/provider-architecture.md`. At that milestone it added no source
+adapters. A10 later adds PostgreSQL alongside the preserved SQLite default.
 
 Task A9.2 has since introduced typed contracts and dependency injection around
 those existing implementations only. No alternative provider has been added.
@@ -70,9 +73,9 @@ migration, or processing behavior was introduced.
 
 Completed:
 
-- Added strict schema version 1 YAML at `texoryn.yaml`, with supported
-  provider identifiers limited to SQLite, local storage, Rust parsing, FTS5,
-  database jobs, and optional OpenAI.
+- Added strict schema version 1 YAML at `texoryn.yaml`. At A9.3 it exposed
+  SQLite, local storage, Rust parsing, FTS5, database jobs, and optional
+  OpenAI; A10 adds the PostgreSQL/native-search pair.
 - Kept secrets environment-only and preserved `TEXORYN_*` compatibility.
   Resolution is CLI override, environment, YAML, then existing defaults.
 - Added one shared loader used by API and worker settings before composition
@@ -124,6 +127,32 @@ Completed:
 
 See `docs/health-and-capabilities.md` for endpoint contracts, probe semantics,
 and availability definitions.
+
+## Task A10: PostgreSQL and native full-text search
+
+Status: implementation and real-service integration validation are complete.
+All five PostgreSQL integration tests passed against an isolated PostgreSQL
+16.16 container. This validates the tested configuration only; other server
+versions remain unverified.
+
+The implementation adds a SQLAlchemy/psycopg PostgreSQL database provider,
+selectable by both API and worker composition while retaining SQLite as the
+default. Version-1 configuration pairs `postgresql` only with
+`postgresql_fts`; secrets remain in `TEXORYN_DATABASE_URL`. PostgreSQL
+migrations create a trigger-maintained `tsvector`/GIN index and native search
+adapter. PostgreSQL queue claims use `FOR UPDATE SKIP LOCKED`; no external
+broker or vector search is added.
+
+The PostgreSQL search adapter returns the existing result contract but is not
+FTS5-equivalent: it uses the `simple` text-search configuration, PostgreSQL
+ranking/snippet generation, and explicitly rejects trailing-asterisk prefix
+queries. Real tests confirmed exact-token searches for Arabic and French;
+language-aware stemming and morphology remain unsupported. `texoryn init` now
+offers both SQLite and PostgreSQL, with SQLite remaining the default.
+
+SQLite-to-PostgreSQL data migration remains separate and is not automatic.
+Docker Compose deployment remains a later milestone. The Rust parser, its
+default selection, parser adapter behavior, and OCR state are unchanged.
 
 ## Phase 0: repository setup
 
@@ -201,11 +230,16 @@ Until resolved:
 
 ## Phase 2: database foundation and document intake
 
-Status: database schema, migrations, transaction services, upload API, private storage, durable processing jobs, local Rust-parser worker, and SQLite full-text search implemented.
+Status: database schema, migrations, transaction services, upload API,
+private storage, durable processing jobs, local Rust-parser worker, and
+SQLite full-text search implemented; A10 adds PostgreSQL persistence/search
+subject to real-service validation.
 
 Completed:
 
-- Selected local-first SQLite with SQLAlchemy 2.x; PostgreSQL-specific infrastructure is deferred because no immediate requirement is established.
+- Established SQLite as the default local-first SQLAlchemy 2.x provider.
+  PostgreSQL is now an explicit alternative from A10; it does not replace
+  SQLite or migrate existing data.
 - Added Alembic migrations for documents and extracted pages.
 - Added document lifecycle, safe error codes, page-level persistence, explicit status transitions, pagination, atomic page replacement, and cascading deletion.
 - Added an FTS5 page-text index maintained transactionally by SQLite triggers. Query behavior was out of scope at A4 and is delivered in Task A7 below.
@@ -318,11 +352,11 @@ Objectives:
 
 ## Next implementation approval point
 
-Tasks A9.1–A9.4 are complete. The next milestone requires separate approval;
-candidate work must not be inferred from capability reporting. PostgreSQL,
-alternate search/storage, brokers, embeddings/vector search, OCR recovery,
-Docker deployment, and frontends remain separately scoped tasks. Keep the
-Rust parser as Texoryn's default PDF extraction provider. OCR recovery must
+A10's real PostgreSQL integration suite passed against PostgreSQL 16.16.
+This does not validate other server versions or establish FTS5-equivalent
+ranking, snippets, or language processing. No data migration, Docker Compose
+deployment, or other milestone is included. Keep the Rust parser as Texoryn's
+default PDF extraction provider. OCR recovery remains separate: it must
 verify PNG rendering on the approved runtime and resolve French data
 availability; `auto` requires Arabic, French, and English models. It must not
 be enabled by the existing text-layer worker.

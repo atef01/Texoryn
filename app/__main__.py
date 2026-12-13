@@ -21,6 +21,9 @@ from app.core.config_file import (
     write_configuration,
 )
 
+# PostgreSQL is available through init after its real-service suite passed.
+_DATABASE_PROVIDER_CHOICES = ("sqlite", "postgresql")
+
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = _argument_parser()
@@ -38,6 +41,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.non_interactive
         or args.environment
         or args.data_dir
+        or args.database_provider
         or args.llm_provider
         or args.parser_executable
         or args.pdfium_dir
@@ -96,6 +100,11 @@ def _argument_parser() -> argparse.ArgumentParser:
         "--data-dir", type=Path, help="application data directory to write during init"
     )
     parser.add_argument(
+        "--database-provider",
+        choices=_DATABASE_PROVIDER_CHOICES,
+        help="relational database provider to write during init",
+    )
+    parser.add_argument(
         "--llm-provider",
         choices=("disabled", "openai"),
         help="optional LLM provider to write during init",
@@ -120,6 +129,7 @@ def _initialize(args: argparse.Namespace) -> None:
     if args.non_interactive:
         environment = args.environment or "development"
         data_dir = args.data_dir or Path.home() / ".local/share/texoryn"
+        database_provider = args.database_provider or "sqlite"
         llm_provider = args.llm_provider or "disabled"
         parser_executable = args.parser_executable
         pdfium_dir = args.pdfium_dir
@@ -141,6 +151,11 @@ def _initialize(args: argparse.Namespace) -> None:
         )
         default_data_dir = args.data_dir or Path.home() / ".local/share/texoryn"
         data_dir = _prompt_path("Application data directory", default_data_dir)
+        database_provider = _prompt_choice(
+            "Database provider",
+            _DATABASE_PROVIDER_CHOICES,
+            args.database_provider or "sqlite",
+        )
         llm_provider = _prompt_choice(
             "Optional LLM", ("disabled", "openai"), args.llm_provider or "disabled"
         )
@@ -158,17 +173,27 @@ def _initialize(args: argparse.Namespace) -> None:
                 port=args.port if args.port is not None else 8000,
                 data_dir=_absolute_path(data_dir),
             ),
+            database={
+                "provider": database_provider,
+                "path": (
+                    _absolute_path(data_dir) / "texoryn.sqlite3"
+                    if database_provider == "sqlite"
+                    else None
+                ),
+            },
+            search={
+                "provider": "sqlite_fts" if database_provider == "sqlite" else "postgresql_fts"
+            },
             parser=ParserFileConfig(
                 executable=_absolute_path(parser_executable) if parser_executable else None,
                 pdfium_dir=_absolute_path(pdfium_dir) if pdfium_dir else None,
             ),
             llm=LlmFileConfig(provider=None if llm_provider == "disabled" else "openai"),
         )
-        settings = Settings(
-            _env_file=None,
-            **configuration.to_settings_values(),
-            llm_api_key=None,
-        )
+        values = configuration.to_settings_values()
+        if database_provider == "postgresql" and not os.environ.get("TEXORYN_DATABASE_URL"):
+            values["database_url"] = "postgresql+psycopg://init:placeholder@localhost/texoryn_init"
+        settings = Settings(_env_file=None, **values, llm_api_key=None)
         configuration = ConfigurationFile.from_settings(settings)
         path = write_configuration(target, configuration)
     except ValueError as exc:
@@ -176,6 +201,8 @@ def _initialize(args: argparse.Namespace) -> None:
 
     print(f"Created {path}")
     print("Set TEXORYN_LLM_API_KEY in the process environment if OpenAI is enabled.")
+    if database_provider == "postgresql":
+        print("Set TEXORYN_DATABASE_URL to the PostgreSQL connection URL before startup.")
     print("Run `alembic upgrade head`, then `texoryn api` and (when configured) `texoryn worker`.")
 
 
@@ -216,7 +243,7 @@ def _run_worker(settings: Settings) -> None:
             file=sys.stderr,
         )
         raise SystemExit(2)
-    if settings.database_path is None:
+    if settings.database_provider == "sqlite" and settings.database_path is None:
         print(
             "The worker requires database.path in texoryn.yaml or TEXORYN_DATABASE_PATH.",
             file=sys.stderr,

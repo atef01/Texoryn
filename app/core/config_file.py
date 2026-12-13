@@ -80,7 +80,7 @@ class AppFileConfig(_ConfigModel):
 
 
 class DatabaseFileConfig(_ConfigModel):
-    provider: Literal["sqlite"] = "sqlite"
+    provider: Literal["sqlite", "postgresql"] = "sqlite"
     path: Path | None = None
 
 
@@ -103,7 +103,7 @@ class ParserFileConfig(_ConfigModel):
 
 
 class SearchFileConfig(_ConfigModel):
-    provider: Literal["sqlite_fts"] = "sqlite_fts"
+    provider: Literal["sqlite_fts", "postgresql_fts"] = "sqlite_fts"
 
 
 class JobsFileConfig(_ConfigModel):

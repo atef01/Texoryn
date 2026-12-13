@@ -79,7 +79,7 @@ def test_interactive_init_prompts_and_accepts_defaults(
             return True
 
     monkeypatch.setattr(sys, "stdin", InteractiveStdin(""))
-    answers = iter(("", "", "openai", "", ""))
+    answers = iter(("", "", "", "openai", "", ""))
     monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
 
     main(["init"])
@@ -90,6 +90,24 @@ def test_interactive_init_prompts_and_accepts_defaults(
     assert config.llm.provider == "openai"
     assert config.parser.executable is None
     assert config.parser.pdfium_dir is None
+
+
+def test_non_interactive_init_supports_validated_postgresql(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    main(["init", "--non-interactive", "--database-provider", "postgresql"])
+
+    config_path = tmp_path / "texoryn.yaml"
+    config = read_configuration(config_path)
+    assert config is not None
+    assert config.database.provider == "postgresql"
+    assert config.search.provider == "postgresql_fts"
+    assert "TEXORYN_DATABASE_URL" in capsys.readouterr().out
+    assert "placeholder" not in config_path.read_text(encoding="utf-8")
 
 
 def test_interactive_invalid_choice_is_reported_without_creating_file(

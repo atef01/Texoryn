@@ -151,6 +151,7 @@ class ProcessingQueue(ProcessingJobProvider):
                     )
                     .order_by(ProcessingJob.created_at, ProcessingJob.id)
                     .limit(1)
+                    .with_for_update(skip_locked=True)
                 )
                 if candidate is None:
                     return None
@@ -287,10 +288,12 @@ class ProcessingQueue(ProcessingJobProvider):
         max_attempts: int,
     ) -> None:
         stale_jobs = session.scalars(
-            select(ProcessingJob).where(
+            select(ProcessingJob)
+            .where(
                 ProcessingJob.status == "processing",
                 ProcessingJob.lease_expires_at <= now,
             )
+            .with_for_update(skip_locked=True)
         )
         for job in stale_jobs:
             document = session.get(Document, job.document_id)

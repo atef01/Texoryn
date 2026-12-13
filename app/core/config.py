@@ -15,6 +15,8 @@ from pydantic import (
     model_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 from app.core.config_file import (
     CONFIG_FILENAME,
@@ -24,10 +26,10 @@ from app.core.config_file import (
 
 Environment = Literal["development", "test", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
-DatabaseProviderName = Literal["sqlite"]
+DatabaseProviderName = Literal["sqlite", "postgresql"]
 StorageProviderName = Literal["local"]
 ParserProviderName = Literal["rust"]
-SearchProviderName = Literal["sqlite_fts"]
+SearchProviderName = Literal["sqlite_fts", "postgresql_fts"]
 JobsProviderName = Literal["database"]
 LLMProviderName = Literal["openai"]
 
@@ -47,6 +49,7 @@ class Settings(BaseSettings):
     log_level: LogLevel = "INFO"
     data_dir: Path = Field(default_factory=lambda: Path.home() / ".local" / "share" / "texoryn")
     database_provider: DatabaseProviderName = "sqlite"
+    database_url: SecretStr | None = None
     document_storage_dir: Path | None = None
     storage_provider: StorageProviderName = "local"
     database_path: Path | None = None
@@ -95,8 +98,30 @@ class Settings(BaseSettings):
     def validate_runtime_configuration(self) -> "Settings":
         if self.document_storage_dir is None:
             self.document_storage_dir = self.data_dir / "documents"
-        if self.database_path is None:
+        if self.database_provider == "sqlite" and self.database_path is None:
             self.database_path = self.data_dir / "texoryn.sqlite3"
+        if self.database_provider == "postgresql":
+            if self.database_url is None:
+                raise ValueError("TEXORYN_DATABASE_URL is required for PostgreSQL")
+            try:
+                url = make_url(self.database_url.get_secret_value())
+            except (ArgumentError, TypeError, ValueError):
+                raise ValueError("TEXORYN_DATABASE_URL must be a valid PostgreSQL URL") from None
+            if (
+                url.get_backend_name() != "postgresql"
+                or url.drivername not in {"postgresql", "postgresql+psycopg"}
+                or not url.database
+            ):
+                raise ValueError(
+                    "TEXORYN_DATABASE_URL must use PostgreSQL and include a database name"
+                )
+            if self.search_provider != "postgresql_fts":
+                raise ValueError("PostgreSQL requires search_provider=postgresql_fts")
+        else:
+            if self.database_url is not None:
+                raise ValueError("TEXORYN_DATABASE_URL is only valid for PostgreSQL")
+            if self.search_provider != "sqlite_fts":
+                raise ValueError("SQLite requires search_provider=sqlite_fts")
         if self.worker_lease_seconds is None:
             self.worker_lease_seconds = self.parser_timeout_seconds + 60
         elif self.worker_lease_seconds <= self.parser_timeout_seconds + 1:

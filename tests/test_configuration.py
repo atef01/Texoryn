@@ -194,6 +194,61 @@ def test_existing_texoryn_environment_variables_and_secret_redaction(
     assert "do-not-print-this" not in repr(ConfigurationFile.from_settings(settings))
 
 
+def test_postgresql_requires_url_and_native_search_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEXORYN_DATABASE_PROVIDER", "postgresql")
+    monkeypatch.setenv("TEXORYN_SEARCH_PROVIDER", "postgresql_fts")
+    with pytest.raises(ConfigurationError, match="TEXORYN_DATABASE_URL is required"):
+        load_settings()
+
+    secret_url = "postgresql://texoryn:do-not-print-this@localhost/texoryn"
+    monkeypatch.setenv("TEXORYN_DATABASE_URL", secret_url)
+    settings = load_settings()
+
+    assert settings.database_provider == "postgresql"
+    assert settings.search_provider == "postgresql_fts"
+    assert settings.database_path is None
+    assert settings.database_url is not None
+    assert "do-not-print-this" not in repr(settings.database_url)
+
+
+@pytest.mark.parametrize(
+    ("database_provider", "search_provider"),
+    [("sqlite", "postgresql_fts"), ("postgresql", "sqlite_fts")],
+)
+def test_database_and_search_provider_combinations_are_validated(
+    monkeypatch: pytest.MonkeyPatch,
+    database_provider: str,
+    search_provider: str,
+) -> None:
+    monkeypatch.setenv("TEXORYN_DATABASE_PROVIDER", database_provider)
+    monkeypatch.setenv("TEXORYN_SEARCH_PROVIDER", search_provider)
+    if database_provider == "postgresql":
+        monkeypatch.setenv(
+            "TEXORYN_DATABASE_URL",
+            "postgresql://texoryn:secret-value@localhost/texoryn",
+        )
+
+    with pytest.raises(ConfigurationError) as raised:
+        load_settings()
+
+    assert "requires search_provider" in str(raised.value)
+    assert "secret-value" not in str(raised.value)
+
+
+def test_postgresql_url_validation_redacts_invalid_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TEXORYN_DATABASE_PROVIDER", "postgresql")
+    monkeypatch.setenv("TEXORYN_SEARCH_PROVIDER", "postgresql_fts")
+    monkeypatch.setenv("TEXORYN_DATABASE_URL", "not-a-url-with-secret-value")
+
+    with pytest.raises(ConfigurationError) as raised:
+        load_settings()
+
+    assert "secret-value" not in str(raised.value)
+    assert "not-a-url-with-secret-value" not in str(raised.value)
+
+
 def test_yaml_rejects_secret_fields_and_redacts_values(tmp_path: Path) -> None:
     path = tmp_path / "texoryn.yaml"
     path.write_text(

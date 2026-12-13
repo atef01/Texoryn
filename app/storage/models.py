@@ -51,17 +51,30 @@ class Base(DeclarativeBase):
 class Document(Base):
     __tablename__ = "documents"
     __table_args__ = (
-        CheckConstraint("length(id) = 32", name="ck_documents_id_uuid_hex"),
+        CheckConstraint("length(id) = 32", name="ck_documents_id_uuid_hex").ddl_if(
+            dialect="sqlite"
+        ),
+        CheckConstraint("id ~ '^[0-9a-f]{32}$'", name="ck_documents_id_uuid_hex").ddl_if(
+            dialect="postgresql"
+        ),
         CheckConstraint("file_size > 0", name="ck_documents_file_size_positive"),
         CheckConstraint("length(sha256) = 64", name="ck_documents_sha256_length"),
         CheckConstraint(
             "sha256 NOT GLOB '*[^0-9a-f]*'",
             name="ck_documents_sha256_hex",
-        ),
+        ).ddl_if(dialect="sqlite"),
+        CheckConstraint(
+            "sha256 ~ '^[0-9a-f]{64}$'",
+            name="ck_documents_sha256_hex",
+        ).ddl_if(dialect="postgresql"),
         CheckConstraint(
             "length(storage_key) = 32 AND storage_key NOT GLOB '*[^0-9a-f]*'",
             name="ck_documents_storage_key",
-        ),
+        ).ddl_if(dialect="sqlite"),
+        CheckConstraint(
+            "storage_key ~ '^[0-9a-f]{32}$'",
+            name="ck_documents_storage_key",
+        ).ddl_if(dialect="postgresql"),
         CheckConstraint(
             "page_count IS NULL OR page_count > 0",
             name="ck_documents_page_count_positive",
@@ -128,7 +141,12 @@ class Document(Base):
 class DocumentPage(Base):
     __tablename__ = "document_pages"
     __table_args__ = (
-        CheckConstraint("length(id) = 32", name="ck_document_pages_id_uuid_hex"),
+        CheckConstraint("length(id) = 32", name="ck_document_pages_id_uuid_hex").ddl_if(
+            dialect="sqlite"
+        ),
+        CheckConstraint("id ~ '^[0-9a-f]{32}$'", name="ck_document_pages_id_uuid_hex").ddl_if(
+            dialect="postgresql"
+        ),
         CheckConstraint("page_number >= 1", name="ck_document_pages_page_number"),
         CheckConstraint(
             "language IN ('ar', 'fr', 'en', 'auto')",
@@ -171,7 +189,12 @@ class DocumentPage(Base):
 class ProcessingJob(Base):
     __tablename__ = "processing_jobs"
     __table_args__ = (
-        CheckConstraint("length(id) = 32", name="ck_processing_jobs_id_uuid_hex"),
+        CheckConstraint("length(id) = 32", name="ck_processing_jobs_id_uuid_hex").ddl_if(
+            dialect="sqlite"
+        ),
+        CheckConstraint("id ~ '^[0-9a-f]{32}$'", name="ck_processing_jobs_id_uuid_hex").ddl_if(
+            dialect="postgresql"
+        ),
         CheckConstraint(
             "status IN ('queued', 'processing', 'completed', 'failed')",
             name="ck_processing_jobs_status",

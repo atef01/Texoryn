@@ -1,6 +1,6 @@
 # Texoryn
 
-Texoryn is a self-hosted, local-first PDF intelligence and retrieval-augmented generation (RAG) platform. This repository contains the Python API, Rust parser adapter, SQLite persistence, secure local PDF upload, durable document processing, page-level full-text search, and stateless cited answers. Embeddings and semantic search are not implemented.
+Texoryn is a self-hosted PDF intelligence and retrieval-augmented generation (RAG) platform. This repository contains the Python API, Rust parser adapter, SQLite or PostgreSQL persistence, secure local PDF upload, durable document processing, page-level full-text search, and stateless cited answers. SQLite remains the default. Embeddings and semantic search are not implemented.
 
 ## Current status
 
@@ -12,10 +12,10 @@ Implemented:
 - `GET /health` and `GET /version`.
 - PDF upload, metadata listing/retrieval, and deletion endpoints backed by private local storage.
 - Async Rust parser adapter with explicit executable/PDFium configuration, subprocess timeout handling, bounded output, and strict JSONL validation.
-- SQLite document/page models, explicit SQLAlchemy transaction services, and Alembic migrations.
-- Durable SQLite processing jobs, an independent polling worker with leases and bounded attempts, and atomic page persistence.
-- SQLite FTS5 search over completed document pages, with safe snippets and bounded pagination.
-- Stateless lexical RAG answers using the existing FTS5 service, bounded page evidence, and citations validated against pages retrieved for that request.
+- SQLite/PostgreSQL document/page models, explicit SQLAlchemy transaction services, and Alembic migrations.
+- Durable database-backed processing jobs, an independent polling worker with leases and bounded attempts, and atomic page persistence.
+- SQLite FTS5 or PostgreSQL-native full-text search over completed document pages, with safe snippets and bounded pagination.
+- Stateless lexical RAG answers using the selected search adapter, bounded page evidence, and citations validated against pages retrieved for that request.
 - An explicitly selected OpenAI Chat Completions provider with strict structured output, bounded requests, and safe provider errors.
 - Settings, API, and parser-contract tests.
 
@@ -26,22 +26,23 @@ Not implemented: OCR, embeddings, semantic retrieval, authentication, conversati
 - **API:** FastAPI was selected in the original project architecture and retained. The API layer owns HTTP routes and response schemas; services produce system information; `app/core/config.py` owns configuration; `app/infrastructure/` owns operational integrations such as logging.
 - **Configuration:** A strict, versioned YAML file is resolved with `TEXORYN_*` environment variables by the existing Pydantic Settings layer. Secrets remain environment-only; no `.env` file is loaded implicitly.
 - **Logging:** The application uses Python's standard logging library with JSON-formatted records; no separate logging service or library is required.
-- **Database:** SQLite with SQLAlchemy 2.x is the initial local-first store, including the existing FTS5 page index. Alembic owns schema changes; application startup never creates tables. PostgreSQL-specific infrastructure is deferred until a demonstrated requirement.
+- **Database:** SQLite with SQLAlchemy 2.x is the default local-first store and uses FTS5. PostgreSQL is an explicit alternative with native full-text search; it does not replace SQLite or migrate its data. Alembic owns schema changes; application startup never creates tables. See [PostgreSQL provider](docs/postgresql.md) for validation status and limitations.
 - **Persistence boundary:** `app/storage/` stores document metadata, extracted page text, and private PDF files. `app/services/documents.py` coordinates database operations with compensating filesystem actions; uploaded bytes are never stored under their client filename.
 - **Environment separation:** Interactive API docs are available in development and disabled in production. Production requires explicit parser and PDFium paths. The process endpoint only enqueues work; the independent worker invokes the parser.
 - **Parser boundary:** The Rust parser remains an external dependency and Texoryn's default PDF extraction provider. Python owns subprocess execution, timeout/cleanup, JSONL validation, and typed result normalization. The adapter requires explicitly configured runtime paths and never downloads or silently discovers a parser or PDFium library.
 - **OCR:** Disabled for the initial application workflow. Text-layer and OCR health must remain independent when OCR support is implemented.
-- **RAG:** `app/retrieval/` reuses A7's completed-document FTS5 ranking and adds bounded context construction, a provider-neutral interface, and allowlisted source-ID citation mapping. Initial generation uses one explicit OpenAI provider over HTTPS; no provider is selected by default. Questions and answers are not persisted.
+- **RAG:** `app/retrieval/` reuses completed-document lexical search and adds bounded context construction, a provider-neutral interface, and allowlisted source-ID citation mapping. Initial generation uses one explicit OpenAI provider over HTTPS; no provider is selected by default. Questions and answers are not persisted.
 - **Provider privacy:** Retrieved page text and the question are transmitted to OpenAI only when `TEXORYN_LLM_PROVIDER=openai` and an API key are configured. There is no authentication or ownership isolation; do not expose this service as a multi-user endpoint.
 
 ## Prerequisites
 
 - Python 3.11 or newer.
-- SQLite support in Python's standard library with FTS5 enabled.
+- SQLite support in Python's standard library with FTS5 enabled when SQLite is selected.
+- An externally managed PostgreSQL instance when PostgreSQL is selected; real integration tests have passed against PostgreSQL 16.16. Other versions remain unverified.
 - `uv` or Python's built-in `venv` and `pip`.
 - For document processing: the external Rust parser release and an explicitly configured compatible PDFium runtime. The local PDFium binary is not verified for production redistribution.
 
-Application startup and the standard test suite do not require PDFium, Tesseract, an API key, or network access. Calling the answer endpoint with a configured provider requires network access to that provider. Application startup checks its local SQLite connection; the health route does not require migrated tables or claim database readiness.
+Application startup and the ordinary test suite do not require PDFium, Tesseract, an API key, or PostgreSQL. Calling the answer endpoint with a configured provider requires network access to that provider. The PostgreSQL integration suite requires a real test service. Application startup checks the selected database connection; health readiness additionally verifies migrated application tables.
 
 ## Development setup
 
@@ -70,7 +71,7 @@ After applying migrations and configuring explicit parser/PDFium paths, run a se
 texoryn worker
 ```
 
-The legacy `texoryn-app worker` command remains available. The worker does not start with the API. It polls SQLite, claims jobs transactionally, and processes one document at a time per worker process. Multiple local workers can claim different jobs, but SQLite remains a single-host, limited-write-concurrency database.
+The legacy `texoryn-app worker` command remains available. The worker does not start with the API. It polls the selected relational database and processes one document at a time per worker process. PostgreSQL uses transactional row locking with `SKIP LOCKED`; SQLite remains a single-host database with limited write concurrency.
 
 Run tests and checks with:
 
@@ -89,7 +90,7 @@ alembic upgrade head
 alembic downgrade -1
 ```
 
-Review autogenerated migrations before applying them. Back up the SQLite database before production migrations. The application opens and checks its configured database connection during startup, then disposes it at shutdown; it never creates or upgrades tables automatically. Run `alembic upgrade head` explicitly before using persistence.
+Review autogenerated migrations before applying them. Back up the database before production migrations. The application opens and checks its configured database connection during startup, then disposes it at shutdown; it never creates or upgrades tables automatically. Run `alembic upgrade head` explicitly before using persistence.
 
 ## Configuration
 
@@ -103,6 +104,9 @@ Settings resolve in this order: explicit CLI setting overrides, `TEXORYN_*` envi
 | `TEXORYN_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`. |
 | `TEXORYN_DATA_DIR` | `~/.local/share/texoryn` | Application data root. |
 | `TEXORYN_DATABASE_PATH` | `<data-dir>/texoryn.sqlite3` | Absolute SQLite database file path. |
+| `TEXORYN_DATABASE_PROVIDER` | `sqlite` | `sqlite` or `postgresql`; must be paired with the matching search provider. |
+| `TEXORYN_DATABASE_URL` | unset | Environment-only PostgreSQL connection URL; required for PostgreSQL. |
+| `TEXORYN_SEARCH_PROVIDER` | `sqlite_fts` | `sqlite_fts` or `postgresql_fts`; see the configuration guide for valid pairs. |
 | `TEXORYN_DOCUMENT_STORAGE_DIR` | `<data-dir>/documents` | Private directory for PDF files; created with mode `0700`. |
 | `TEXORYN_MAX_UPLOAD_SIZE_BYTES` | `26214400` | Maximum PDF file payload (25 MiB), enforced while reading the upload in bounded chunks. |
 | `TEXORYN_PARSER_EXECUTABLE` | unset | Absolute executable path. Optional for API-only development; required by the worker and in production. |
@@ -112,7 +116,7 @@ Settings resolve in this order: explicit CLI setting overrides, `TEXORYN_*` envi
 | `TEXORYN_WORKER_POLL_INTERVAL_SECONDS` | `1` | Delay between empty queue polls (0.1–60 seconds). |
 | `TEXORYN_WORKER_MAX_ATTEMPTS` | `3` | Maximum claims per document, including the initial attempt (1–20). Failed jobs require an explicit process request to retry. |
 | `TEXORYN_WORKER_LEASE_SECONDS` | parser timeout + `60` | Claim lease; an explicit value must exceed the parser timeout by at least 2 seconds. Expired claims are recovered by the next worker poll. |
-| `TEXORYN_RAG_MAX_RETRIEVAL_PAGES` | `5` | Maximum ranked page records selected from FTS5 (1–20). |
+| `TEXORYN_RAG_MAX_RETRIEVAL_PAGES` | `5` | Maximum ranked page records selected from the active lexical search provider (1–20). |
 | `TEXORYN_RAG_MAX_CONTEXT_CHARS` | `12000` | Maximum serialized evidence context size (2048–32000 characters). |
 | `TEXORYN_RAG_MAX_PAGE_CHARS` | `6000` | Maximum page text supplied to the model (256–12000 characters); truncated text is marked explicitly. |
 | `TEXORYN_LLM_PROVIDER` | unset | Must be explicitly set to `openai` to enable generation. No provider is inferred from credentials. |
@@ -153,11 +157,11 @@ Jobs use a single row per document with queued/processing/completed/failed statu
 
 ## Full-text search
 
-`GET /api/v1/search?q=...&page=1&page_size=20&document_id=...` searches the existing SQLite FTS5 external-content index. It returns page-level matches only for documents whose current status is `completed`; uploaded, queued, processing, and failed documents are excluded. A valid but unknown `document_id` produces an empty result set. Query length is limited to 256 characters, `page` is 1–1,000,000, and `page_size` is 1–100.
+`GET /api/v1/search?q=...&page=1&page_size=20&document_id=...` searches the configured index: SQLite FTS5 by default, or PostgreSQL native full-text search when selected. Both return page-level matches only for documents whose current status is `completed`; uploaded, queued, processing, and failed documents are excluded. A valid but unknown `document_id` produces an empty result set. Query length is limited to 256 characters, `page` is 1–1,000,000, and `page_size` is 1–100.
 
-Supported syntax: Unicode letter/number/underscore terms, quoted phrases, implicit AND between adjacent terms, explicit `AND`/`OR`, and a trailing `*` for term-prefix matching. Operators are case-insensitive; parentheses, `NOT`, `NEAR`, and arbitrary FTS5 syntax are not supported. Malformed queries return a structured 422 error rather than being rewritten. SQL values are bound parameters.
+SQLite supports Unicode letter/number/underscore terms, quoted phrases, implicit AND between adjacent terms, explicit `AND`/`OR`, and trailing-`*` prefix matching. PostgreSQL supports terms, phrases, implicit/explicit `AND`, and `OR`; it rejects prefix queries with a structured error. Neither supports parentheses, `NOT`, or `NEAR`. Tokenization and phrase behavior can differ; SQL values remain bound parameters.
 
-Results are ordered by SQLite FTS5 `bm25()` ascending (lower is a better relative match, not a probability), then document ID and page number for stable ties. Pagination is performed in SQL and the total count uses the same query and lifecycle filters. FTS5 `snippet()` output is bounded and returned with only fixed `<mark>` tags; document text outside those tags is HTML-escaped. Clients must not treat arbitrary document text as markup. Deep `OFFSET` pagination can become slower as the result set grows; this local SQLite implementation is not tuned for large-scale search.
+SQLite results use FTS5 `bm25()` ascending; PostgreSQL uses `ts_rank_cd()` descending. Scores are provider-relative, not probabilities or comparable across providers. Both use document ID and page number tie-breakers. SQLite snippets use FTS5 `snippet()`; PostgreSQL uses `ts_headline()`. Snippets are bounded and escaped, with only fixed `<mark>` tags. PostgreSQL's `simple` configuration does not apply French stemming or Arabic morphology. See [PostgreSQL provider](docs/postgresql.md) for precise differences and validation status.
 
 Example:
 
@@ -187,11 +191,11 @@ GET /api/v1/search?q=%22annual%20report%22%20AND%20revenue&page=1&page_size=20
 }
 ```
 
-The FTS5 index is maintained transactionally by the existing page insert/update/delete triggers, including cascading document deletion and atomic page replacement. A transaction rollback also rolls back trigger updates. No new index or migration is introduced for A7. For manual repair, back up the SQLite database first, then execute `INSERT INTO document_pages_fts(document_pages_fts) VALUES('rebuild');`; check external-content consistency with `INSERT INTO document_pages_fts(document_pages_fts, rank) VALUES('integrity-check', 1);`. These are operator maintenance actions, not application-startup behavior.
+Both provider indexes are maintained transactionally: SQLite FTS5 uses its existing insert/update/delete triggers; PostgreSQL maintains a `tsvector` column with a trigger and GIN index. Transaction rollback also rolls back index changes. SQLite's manual FTS5 rebuild/integrity-check commands apply only to SQLite. Migrations remain explicit and are never run during application startup.
 
 ## Cited answers
 
-`POST /api/v1/answers` accepts a question and optional document restriction. It reuses A7's parameterized FTS5 search over completed documents, selecting at most `TEXORYN_RAG_MAX_RETRIEVAL_PAGES` ranked pages. Natural-language questions are converted to quoted lexical terms joined with `OR`; this is lexical retrieval, not semantic search. The deterministic context builder caps each page and the serialized evidence context, adds source/document/filename/1-based page metadata, and marks any truncated page text. No database transaction stays open during the provider request.
+`POST /api/v1/answers` accepts a question and optional document restriction. It reuses the configured lexical search adapter over completed documents, selecting at most `TEXORYN_RAG_MAX_RETRIEVAL_PAGES` ranked pages. Natural-language questions are converted to quoted lexical terms joined with `OR`; this is lexical retrieval, not semantic search. The deterministic context builder caps each page and the serialized evidence context, adds source/document/filename/1-based page metadata, and marks any truncated page text. No database transaction stays open during the provider request.
 
 Generation is disabled by default. To enable the initial OpenAI provider, set both variables explicitly and securely:
 
@@ -239,25 +243,25 @@ The system instruction treats PDF text as untrusted evidence, prohibits it from 
 
 The configured storage root is created as a private directory (`0700`); files are created with `0600` permissions and generated UUID-hex storage keys. The original filename is metadata only and cannot select a storage path. Uploads are hashed and written in bounded chunks to an exclusive temporary file, flushed, and atomically published without replacing an existing key. No database row is created if storage finalization fails.
 
-After publication, Texoryn inserts the document row in its own SQLite transaction. If that operation fails, the published file is removed; if cleanup itself fails, the API reports a stable error and an orphan may remain. Deletion first creates a private same-directory tombstone, removes the database row in a transaction, and then removes the tombstone; a database failure attempts to restore the file. The filesystem and SQLite do not share an atomic transaction: a process or machine crash between filesystem publication and database commit can leave an orphaned file, and a crash during deletion can leave a hidden tombstone or a record whose file needs recovery. No automatic orphan-reconciliation job exists yet. The multipart parser may spool request bodies before the endpoint applies its file-payload limit, so deployments should also impose an upstream total-request limit.
+After publication, Texoryn inserts the document row in a transaction in the selected database. If that operation fails, the published file is removed; if cleanup itself fails, the API reports a stable error and an orphan may remain. Deletion first creates a private same-directory tombstone, removes the database row in a transaction, and then removes the tombstone; a database failure attempts to restore the file. The filesystem and relational database do not share an atomic transaction: a process or machine crash between filesystem publication and database commit can leave an orphaned file, and a crash during deletion can leave a hidden tombstone or a record whose file needs recovery. No automatic orphan-reconciliation job exists yet. The multipart parser may spool request bodies before the endpoint applies its file-payload limit, so deployments should also impose an upstream total-request limit.
 
 ## Persistence schema and lifecycle
 
 - `documents` stores a UUID identifier, original display filename, generated opaque 32-character `storage_key`, content type, size, SHA-256, status, language/extractor metadata, page count, UTC timestamps, and an optional safe error code. SHA-256 is not unique: without users or ownership, identical content may create separate document records.
 - `document_pages` stores each 1-based page's raw and normalized text, language, extractor, and creation time. `(document_id, page_number)` is unique; the foreign key cascades on document deletion. Empty page text is preserved.
-- An FTS5 external-content index tracks page text and normalized text through database triggers; the dedicated search service filters to completed documents and returns page-level results.
+- SQLite uses an FTS5 external-content index; PostgreSQL uses a trigger-maintained `tsvector` column and GIN index. Each search adapter filters to completed documents and returns page-level results.
 - Status values are `uploaded`, `queued`, `processing`, `completed`, and `failed`. Valid operations are `uploaded -> queued|processing|failed`, `queued -> processing|failed`, `processing -> queued|failed`, and `completed|failed -> queued`. Only the atomic page-save operation can mark a processing document completed. Failed records store a constrained error code, not exception messages or paths.
 - Persistence services own one transaction per operation. Page replacement deletes old rows, inserts the full new page set, updates metadata, and marks the document completed in the same transaction. A failure rolls back the replacement and leaves the document non-completed.
 - The database stores a generated `storage_key`, not an absolute path; the filesystem service resolves keys beneath the configured private root. There is no authentication or ownership model yet, so the application must not be exposed as a multi-user service.
-- Document/status and document/page indexes support metadata and page lookup. SQLite must include FTS5 support for migrations and runtime queries. Search pagination uses `LIMIT`/`OFFSET`; large/deep searches and concurrent writes have not been benchmarked.
+- Document/status and document/page indexes support metadata and page lookup. SQLite must include FTS5 support when SQLite is selected. Search pagination uses `LIMIT`/`OFFSET`; large/deep searches and concurrent writes have not been benchmarked.
 
 ## Current limitations
 
 - No OCR, embeddings, semantic retrieval, authorization, persistent conversation history, or user interface.
 - RAG is lexical and stateless. Citation IDs are checked against retrieved pages, but semantic entailment is not automatically verified. The optional OpenAI provider receives question and retrieved page content; provider retention and privacy controls are governed by the configured provider/account.
 - PDF validation is limited to extension, media type, non-empty content, and a basic signature check; it is not structural validation or malware scanning.
-- Database schema changes require explicit Alembic migrations. SQLite is the current single-instance local-first choice; multi-process/high-concurrency deployment and database backup/restore procedures remain unvalidated.
-- The worker is a local single-host design, not a distributed queue. SQLite write contention, multi-host operation, and production throughput have not been benchmarked.
+- Database schema changes require explicit Alembic migrations. SQLite remains the default; PostgreSQL passed the five real-service integration tests against PostgreSQL 16.16. Other versions and database backup/restore procedures remain unvalidated.
+- The worker is a database-backed local design, not a distributed queue. PostgreSQL uses row locking for competing claims; SQLite write contention, multi-host operation, and production throughput have not been benchmarked.
 - OCR and Tesseract are not used. The local trained-data bundle lacks French data, and the parser's `auto` OCR mode requires Arabic, French, and English models. OCR remains disabled independently of healthy text-layer extraction.
 - The adapter enforces a POSIX process-group cleanup boundary; on non-POSIX platforms it can terminate only the direct parser child.
 - The Rust integration contract is documented in `docs/integrations/rust-pdf-parser.md`; the parser source is in the separate `../pdf-text-parser/` repository and must not be copied into this repository. Bundled PDFium currently targets Linux x86-64; this integration does not establish production PDFium approval or redistribution rights.
