@@ -12,7 +12,24 @@ from app.api.schemas import ErrorDetail, ErrorResponse
 logger = logging.getLogger("texoryn.api")
 
 
+class APIError(Exception):
+    """An expected API failure with a stable public error contract."""
+
+    def __init__(self, status_code: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+
+
 def register_error_handlers(app: FastAPI) -> None:
+    @app.exception_handler(APIError)
+    async def handle_api_error(_request: Request, exc: APIError) -> JSONResponse:
+        if exc.status_code >= 500:
+            logger.error("Request failed", extra={"error_code": exc.code})
+        body = ErrorResponse(error=ErrorDetail(code=exc.code, message=exc.message))
+        return JSONResponse(status_code=exc.status_code, content=body.model_dump())
+
     @app.exception_handler(HTTPException)
     async def handle_http_error(_request: Request, exc: HTTPException) -> JSONResponse:
         code = {

@@ -2,7 +2,7 @@
 
 ## Current implementation status
 
-Phase 0 repository setup is complete. Tasks A2 and A3 established the FastAPI foundation and independently tested Rust parser adapter. Task A4 added SQLite document/page persistence and Alembic migrations. The adapter is not yet connected to an upload workflow; ingestion, retrieval, and the user interface remain unimplemented.
+Phase 0 repository setup is complete. Tasks A2 and A3 established the FastAPI foundation and independently tested Rust parser adapter. Task A4 added SQLite document/page persistence and Alembic migrations. Task A5 added PDF upload, private file storage, and document metadata endpoints. Parsing, background processing, retrieval, and the user interface remain unimplemented.
 
 ## Phase 0: repository setup
 
@@ -36,7 +36,7 @@ Proposed Phase 0 layout:
 
 ## Phase 1: application foundation and Rust parser adapter
 
-Status: foundation and parser adapter implemented; runtime health probes and upload integration remain pending.
+Status: foundation, parser adapter, and upload API implemented; runtime health probes and parser-to-document processing integration remain pending.
 
 Completed:
 
@@ -52,7 +52,7 @@ Still required in this phase:
 - Establish and verify the external parser artifact identity and digest for deployable environments.
 - Add deployment packaging only after the parser/PDFium artifact and licensing gates are resolved.
 
-The adapter currently validates a fake executable contract, not a real parser/PDFium runtime. It can be called with a local PDF path, but no HTTP route, upload flow, or user-facing processing status exists yet. The document/page services are implemented but are not connected to the adapter or API.
+The adapter currently validates a fake executable contract, not a real parser/PDFium runtime. Uploaded PDFs are stored and represented as `UPLOADED` documents, but no route or worker invokes the parser, and no user-facing processing status exists.
 
 ## Future OCR recovery work
 
@@ -72,9 +72,9 @@ Until resolved:
 - French OCR cannot rely on `tessdata_best/fra.traineddata`.
 - OCR recovery must not alter or rebuild `pdf-text-parser/` as part of the application implementation.
 
-## Phase 2: database foundation and document ingestion
+## Phase 2: database foundation and document intake
 
-Status: database schema, migrations, and transaction services implemented; upload and ingestion remain pending.
+Status: database schema, migrations, transaction services, upload API, and local file storage implemented; parser ingestion remains pending.
 
 Completed:
 
@@ -84,11 +84,13 @@ Completed:
 - Added an FTS5 page-text index maintained transactionally by SQLite triggers; search queries and APIs remain out of scope.
 - Added migration upgrade/downgrade and isolated-database tests.
 - Application startup opens and disposes the database connection but does not create schema objects or apply migrations.
+- Added multipart PDF upload with bounded byte counting, basic signature/media-type/extension validation, SHA-256 calculation, and `UPLOADED` metadata.
+- Added private generated-key local storage, compensating cleanup on database failures, safe metadata/list/detail/delete endpoints, and deletion rollback using a private tombstone.
+- Documented that signature checks are not structural validation and that filesystem/database operations have a residual crash-consistency window.
 
 Still required:
 
 - Define ownership if/when authentication is introduced; do not globally deduplicate identical checksums without an ownership scope.
-- Implement upload validation and local storage.
 - Add ARQ and Redis background processing.
 - Connect the existing Rust parser adapter to processing and persist parser results through the page service.
 
@@ -160,4 +162,4 @@ Objectives:
 
 ## Next implementation approval point
 
-The next implementation task should define and implement secure upload validation/storage, then connect it to the existing document services and Rust adapter. Keep the existing adapter as the default Rust PDF extraction provider; do not begin OCR recovery, background jobs, or deployment packaging without their own scoped approval.
+The next implementation task should integrate the existing Rust parser adapter with uploaded documents and persist page records through the existing services. Keep the Rust parser as Texoryn's default PDF extraction provider; do not begin OCR recovery, background jobs, or deployment packaging without their own scoped approval.

@@ -7,6 +7,7 @@ from fastapi import FastAPI
 
 from app import __version__
 from app.api.errors import register_error_handlers
+from app.api.routes.documents import router as documents_router
 from app.api.routes.system import router as system_router
 from app.core.config import Settings, get_settings
 from app.infrastructure.database import (
@@ -15,6 +16,9 @@ from app.infrastructure.database import (
     dispose_database_engine,
 )
 from app.infrastructure.logging import configure_logging
+from app.services.documents import DocumentWorkflow
+from app.storage.documents import DocumentService
+from app.storage.files import LocalFileStorage
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -31,6 +35,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 connection.exec_driver_sql("SELECT 1")
             app.state.database_engine = engine
             app.state.database_sessions = create_session_factory(engine)
+            if resolved_settings.document_storage_dir is None:
+                raise RuntimeError("document storage path is not configured")
+            app.state.document_workflow = DocumentWorkflow(
+                DocumentService(app.state.database_sessions),
+                LocalFileStorage(resolved_settings.document_storage_dir),
+            )
             yield
         finally:
             dispose_database_engine(engine)
@@ -45,6 +55,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = resolved_settings
     app.include_router(system_router)
+    app.include_router(documents_router)
     register_error_handlers(app)
     return app
 

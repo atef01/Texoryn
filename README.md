@@ -1,6 +1,6 @@
 # Texoryn
 
-Texoryn is a planned self-hosted, local-first PDF intelligence and retrieval-augmented generation (RAG) platform. This repository contains the Python API foundation, Rust parser adapter, and SQLite persistence foundation; upload processing and RAG are not implemented.
+Texoryn is a planned self-hosted, local-first PDF intelligence and retrieval-augmented generation (RAG) platform. This repository contains the Python API foundation, Rust parser adapter, SQLite persistence, and secure local PDF upload workflow; parsing, background processing, and RAG are not implemented.
 
 ## Current status
 
@@ -10,11 +10,12 @@ Implemented:
 - Validated environment-based settings.
 - JSON structured application logging and consistent API error responses.
 - `GET /health` and `GET /version`.
+- PDF upload, metadata listing/retrieval, and deletion endpoints backed by private local storage.
 - Async Rust parser adapter with explicit executable/PDFium configuration, subprocess timeout handling, bounded output, and strict JSONL validation.
 - SQLite document/page models, explicit SQLAlchemy transaction services, and Alembic migrations.
 - Settings, API, and parser-contract tests.
 
-Not implemented: PDF upload or file writes, background processing, search, embeddings, RAG, authentication, and a frontend. The adapter and persistence services are not yet connected to an API document workflow. The adapter always passes `--ocr never`; OCR is not implemented.
+Not implemented: PDF parsing, background processing, search, embeddings, RAG, authentication, and a frontend. Uploads create `UPLOADED` records but do not invoke the parser. The adapter always passes `--ocr never`; OCR is not implemented.
 
 ## Architecture decisions
 
@@ -22,7 +23,7 @@ Not implemented: PDF upload or file writes, background processing, search, embed
 - **Configuration:** Pydantic Settings reads `TEXORYN_*` environment variables and validates values at startup. No `.env` file is loaded implicitly.
 - **Logging:** The application uses Python's standard logging library with JSON-formatted records; no separate logging service or library is required.
 - **Database:** SQLite with SQLAlchemy 2.x is the initial local-first store. Existing architecture notes proposed PostgreSQL for a later search/RAG direction but established no immediate concurrency or deployment requirement. Alembic owns schema changes; application startup never creates tables. PostgreSQL-specific infrastructure is deferred until a demonstrated requirement.
-- **Persistence boundary:** `app/storage/` stores document metadata and extracted page text. Document/page writes use explicit transactions; replacing pages and setting a document to completed happen atomically. Uploaded file storage is not implemented.
+- **Persistence boundary:** `app/storage/` stores document metadata, extracted page text, and private PDF files. `app/services/documents.py` coordinates database operations with compensating filesystem actions; uploaded bytes are never stored under their client filename.
 - **Environment separation:** Interactive API docs are available in development and disabled in production. Production requires explicit parser and PDFium paths. The current endpoints do not invoke the parser.
 - **Parser boundary:** The Rust parser remains an external dependency and Texoryn's default PDF extraction provider. Python owns subprocess execution, timeout/cleanup, JSONL validation, and typed result normalization. The adapter requires explicitly configured runtime paths and never downloads or silently discovers a parser or PDFium library.
 - **OCR:** Disabled for the initial application workflow. Text-layer and OCR health must remain independent when OCR support is implemented.
@@ -87,8 +88,8 @@ Settings are read from process environment variables with the `TEXORYN_` prefix.
 | `TEXORYN_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`. |
 | `TEXORYN_DATA_DIR` | `~/.local/share/texoryn` | Application data root. |
 | `TEXORYN_DATABASE_PATH` | `<data-dir>/texoryn.sqlite3` | Absolute SQLite database file path. |
-| `TEXORYN_DOCUMENT_STORAGE_DIR` | `<data-dir>/documents` | Reserved document storage location; no upload code uses it yet. |
-| `TEXORYN_MAX_UPLOAD_SIZE_BYTES` | `26214400` | Reserved upload limit (25 MiB); no upload endpoint uses it yet. |
+| `TEXORYN_DOCUMENT_STORAGE_DIR` | `<data-dir>/documents` | Private directory for PDF files; created with mode `0700`. |
+| `TEXORYN_MAX_UPLOAD_SIZE_BYTES` | `26214400` | Maximum PDF file payload (25 MiB), enforced while reading the upload in bounded chunks. |
 | `TEXORYN_PARSER_EXECUTABLE` | unset | Absolute executable path. Optional in development; required in production. |
 | `TEXORYN_PDFIUM_DIR` | unset | Explicit absolute PDFium directory. Optional in development; required in production. No path is auto-discovered and an invalid configured directory is rejected. |
 | `TEXORYN_PARSER_TIMEOUT_SECONDS` | `1860` | Outer parser subprocess timeout in seconds. |
@@ -107,6 +108,21 @@ These settings do not make the local runtime production-ready. The bundled PDFiu
 
 Successful endpoints use the envelope `{"status":"ok","data":...}`. Errors use `{"status":"error","error":{"code":"...","message":"..."}}`. `/health` is a liveness check only; it does not claim that a parser, database, OCR runtime, or other future dependency is healthy. `/version` reports the application package version and configured environment.
 
+## PDF document API
+
+- `POST /api/v1/documents` accepts one multipart field named `file` and returns `201` with document metadata in `UPLOADED` status.
+- `GET /api/v1/documents?limit=50&offset=0` lists metadata using A4 pagination (limit 1–100).
+- `GET /api/v1/documents/{document_id}` retrieves metadata or returns a structured `404`.
+- `DELETE /api/v1/documents/{document_id}` removes the private file and document/page records, returning a success envelope. If the file is already missing, the database record is still removed.
+
+Responses include the ID, original display filename, content type, size, SHA-256, lifecycle metadata, and safe error code. They never include a storage key or filesystem path. The endpoint accepts the `application/pdf` media type and a `.pdf` filename. It enforces the configured limit against bytes read from the upload stream, independent of `Content-Length`. The file must contain `%PDF-` within its first 1024 bytes and be non-empty. This is basic signature validation only: it does not verify PDF structure, page count, embedded content, malware, or decompression/resource behavior; full structural validation belongs to the parsing stage.
+
+## Private file storage and consistency
+
+The configured storage root is created as a private directory (`0700`); files are created with `0600` permissions and generated UUID-hex storage keys. The original filename is metadata only and cannot select a storage path. Uploads are hashed and written in bounded chunks to an exclusive temporary file, flushed, and atomically published without replacing an existing key. No database row is created if storage finalization fails.
+
+After publication, Texoryn inserts the document row in its own SQLite transaction. If that operation fails, the published file is removed; if cleanup itself fails, the API reports a stable error and an orphan may remain. Deletion first creates a private same-directory tombstone, removes the database row in a transaction, and then removes the tombstone; a database failure attempts to restore the file. The filesystem and SQLite do not share an atomic transaction: a process or machine crash between filesystem publication and database commit can leave an orphaned file, and a crash during deletion can leave a hidden tombstone or a record whose file needs recovery. No automatic orphan-reconciliation job exists yet. The multipart parser may spool request bodies before the endpoint applies its file-payload limit, so deployments should also impose an upstream total-request limit.
+
 ## Persistence schema and lifecycle
 
 - `documents` stores a UUID identifier, original display filename, generated opaque 32-character `storage_key`, content type, size, SHA-256, status, language/extractor metadata, page count, UTC timestamps, and an optional safe error code. SHA-256 is not unique: without users or ownership, identical content may create separate document records.
@@ -114,14 +130,15 @@ Successful endpoints use the envelope `{"status":"ok","data":...}`. Errors use `
 - An FTS5 external-content index tracks page text and normalized text through database triggers. No search query/service or HTTP endpoint is implemented; the index is storage groundwork only.
 - Status values are `uploaded`, `queued`, `processing`, `completed`, and `failed`. Valid operations are `uploaded -> queued|processing|failed`, `queued -> processing|failed`, `processing -> queued|failed`, and `completed|failed -> queued`. Only the atomic page-save operation can mark a processing document completed. Failed records store a constrained error code, not exception messages or paths.
 - Persistence services own one transaction per operation. Page replacement deletes old rows, inserts the full new page set, updates metadata, and marks the document completed in the same transaction. A failure rolls back the replacement and leaves the document non-completed.
-- No upload bytes are stored by these services. `storage_key` is generated internally and is not an absolute path. There is no authentication or ownership model yet, so the application must not be exposed as a multi-user service.
+- The database stores a generated `storage_key`, not an absolute path; the filesystem service resolves keys beneath the configured private root. There is no authentication or ownership model yet, so the application must not be exposed as a multi-user service.
 - Document/status and document/page indexes support metadata and page lookup. SQLite must include FTS5 support for migrations; the migration creates the text index and keeps it synchronized, but query behavior remains deferred to the search phase.
 
 ## Current limitations
 
-- No upload, file writes, task queue, search, embeddings, LLM/RAG, authorization, or user interface.
+- No PDF parsing, task queue, search, embeddings, LLM/RAG, authorization, or user interface.
+- PDF validation is limited to extension, media type, non-empty content, and a basic signature check; it is not structural validation or malware scanning.
 - Database schema changes require explicit Alembic migrations. SQLite is the current single-instance local-first choice; multi-process/high-concurrency deployment and database backup/restore procedures remain unvalidated.
-- The parser adapter is not yet connected to an HTTP upload or persisted document workflow.
+- The parser adapter is not yet connected to uploaded documents or persisted processing status.
 - OCR and Tesseract are not used; the local trained-data bundle lacks French data, and `auto` OCR requires Arabic, French, and English data.
 - The adapter enforces a POSIX process-group cleanup boundary; on non-POSIX platforms it can terminate only the direct parser child.
 - The Rust integration contract is documented in `docs/integrations/rust-pdf-parser.md`; the parser source is in the separate `../pdf-text-parser/` repository and must not be copied into this repository.

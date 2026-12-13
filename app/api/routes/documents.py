@@ -1,0 +1,131 @@
+"""Document upload and metadata endpoints."""
+
+from typing import Annotated
+
+from fastapi import APIRouter, File, Query, Request, UploadFile
+from starlette.concurrency import run_in_threadpool
+
+from app.api.errors import APIError
+from app.api.schemas import (
+    DocumentDeleted,
+    DocumentDeletedResponse,
+    DocumentListData,
+    DocumentListResponse,
+    DocumentMetadata,
+    DocumentResponse,
+)
+from app.services.documents import DocumentWorkflow, DocumentWorkflowError
+from app.storage.documents import DocumentNotFoundError, DocumentServiceError
+from app.storage.files import FileStorageError, UploadRejectedError
+from app.storage.models import Document
+
+router = APIRouter(prefix="/api/v1/documents", tags=["documents"])
+
+
+def _workflow(request: Request) -> DocumentWorkflow:
+    return request.app.state.document_workflow
+
+
+def _metadata(document: Document) -> DocumentMetadata:
+    return DocumentMetadata(
+        id=document.id,
+        original_filename=document.original_filename,
+        content_type=document.content_type,
+        file_size=document.file_size,
+        sha256=document.sha256,
+        status=document.status,
+        page_count=document.page_count,
+        language=document.language,
+        extractor=document.extractor,
+        created_at=document.created_at,
+        updated_at=document.updated_at,
+        processed_at=document.processed_at,
+        error_code=document.error_code,
+    )
+
+
+@router.post("", response_model=DocumentResponse, status_code=201)
+async def upload_document(
+    request: Request,
+    files: Annotated[list[UploadFile], File(alias="file")],
+) -> DocumentResponse:
+    if len(files) != 1:
+        raise APIError(422, "invalid_file_count", "Exactly one PDF file must be uploaded.")
+    file = files[0]
+    settings = request.app.state.settings
+    try:
+        document = await run_in_threadpool(
+            _workflow(request).upload,
+            file.file,
+            filename=file.filename,
+            content_type=file.content_type,
+            max_size_bytes=settings.max_upload_size_bytes,
+        )
+    except UploadRejectedError as exc:
+        raise APIError(exc.status_code, exc.code, exc.message) from None
+    except FileStorageError:
+        raise APIError(
+            500,
+            "storage_error",
+            "The uploaded document could not be stored.",
+        ) from None
+    except DocumentWorkflowError as exc:
+        raise APIError(500, exc.code, exc.message) from None
+    except DocumentServiceError:
+        raise APIError(
+            400,
+            "invalid_document",
+            "The uploaded document metadata is invalid.",
+        ) from None
+    return DocumentResponse(data=_metadata(document))
+
+
+@router.get("", response_model=DocumentListResponse)
+def list_documents(
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> DocumentListResponse:
+    try:
+        documents = _workflow(request).list_documents(limit=limit, offset=offset)
+    except DocumentWorkflowError as exc:
+        raise APIError(500, exc.code, exc.message) from None
+    return DocumentListResponse(
+        data=DocumentListData(
+            documents=[_metadata(document) for document in documents],
+            limit=limit,
+            offset=offset,
+        )
+    )
+
+
+@router.get("/{document_id}", response_model=DocumentResponse)
+def get_document(request: Request, document_id: str) -> DocumentResponse:
+    try:
+        document = _workflow(request).get_document(document_id)
+    except DocumentNotFoundError:
+        raise APIError(404, "not_found", "Document was not found.") from None
+    except DocumentServiceError:
+        raise APIError(400, "invalid_document_id", "The document identifier is invalid.") from None
+    except DocumentWorkflowError as exc:
+        raise APIError(500, exc.code, exc.message) from None
+    return DocumentResponse(data=_metadata(document))
+
+
+@router.delete("/{document_id}", response_model=DocumentDeletedResponse)
+def delete_document(request: Request, document_id: str) -> DocumentDeletedResponse:
+    try:
+        _workflow(request).delete(document_id)
+    except DocumentNotFoundError:
+        raise APIError(404, "not_found", "Document was not found.") from None
+    except DocumentServiceError:
+        raise APIError(400, "invalid_document_id", "The document identifier is invalid.") from None
+    except FileStorageError:
+        raise APIError(
+            500,
+            "storage_error",
+            "The document file could not be safely removed.",
+        ) from None
+    except DocumentWorkflowError as exc:
+        raise APIError(500, exc.code, exc.message) from None
+    return DocumentDeletedResponse(data=DocumentDeleted(id=document_id))

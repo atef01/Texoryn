@@ -13,6 +13,7 @@ from app.parsers.models import ExtractedPage, ParserLanguage
 from app.storage.models import Document, DocumentPage
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_STORAGE_KEY_RE = re.compile(r"^[0-9a-f]{32}$")
 _ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,99}$")
 _LANGUAGES = frozenset({"ar", "fr", "en", "auto"})
 _EXTRACTORS = frozenset({"text_layer", "ocr"})
@@ -63,6 +64,7 @@ class DocumentService:
         file_size: int,
         sha256: str,
         language: ParserLanguage = "auto",
+        storage_key: str | None = None,
     ) -> Document:
         filename = self._validate_filename(original_filename)
         if not isinstance(content_type, str) or not content_type or len(content_type) > 127:
@@ -75,10 +77,14 @@ class DocumentService:
             raise DocumentServiceError("sha256 must contain exactly 64 hexadecimal characters")
         if not isinstance(language, str) or language not in _LANGUAGES:
             raise DocumentServiceError("language is unsupported")
+        if storage_key is None:
+            storage_key = uuid4().hex
+        elif not isinstance(storage_key, str) or not _STORAGE_KEY_RE.fullmatch(storage_key):
+            raise DocumentServiceError("storage_key must be a generated UUID hex value")
 
         document = Document(
             original_filename=filename,
-            storage_key=uuid4().hex,
+            storage_key=storage_key,
             content_type=content_type,
             file_size=file_size,
             sha256=sha256.lower(),

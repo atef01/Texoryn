@@ -236,4 +236,23 @@ Indexes support document status/list lookup and page lookup by document/page num
 
 ### Remaining limitations
 
-There are no upload endpoints or file writes, worker jobs, search/RAG features, authentication, user ownership, or multi-tenant isolation. SQLite multi-process/high-concurrency behavior, backup/restore, and production migration operations have not been validated. Document/page services persist metadata and extracted text only; they do not call the Rust parser.
+At the A4 checkpoint, there were no upload endpoints or file writes, worker jobs, search/RAG features, authentication, user ownership, or multi-tenant isolation. SQLite multi-process/high-concurrency behavior, backup/restore, and production migration operations have not been validated. Document/page services persisted metadata and extracted text only; they did not call the Rust parser.
+
+## Task A5 update: PDF upload and secure local storage
+
+**Status:** Implemented in `texoryn-app/`; no database migration was required.
+
+### API and validation
+
+- `POST /api/v1/documents` accepts one multipart `file`, checks the configured maximum against bytes read in bounded chunks, requires a `.pdf` filename and `application/pdf` media type, rejects empty files, and checks for `%PDF-` within the first 1024 bytes. It creates a document with `uploaded` status and returns public metadata.
+- `GET /api/v1/documents` uses the A4 list service with `limit` (1–100) and `offset`; `GET /api/v1/documents/{id}` retrieves metadata; `DELETE /api/v1/documents/{id}` removes the document and its cascading pages.
+- Responses exclude storage keys and filesystem paths. Identical SHA-256 values are allowed because ownership and deduplication scope are not defined.
+- Signature validation is not structural PDF validation. It does not confirm that a PDF can be parsed, count pages, or inspect active content; that belongs to A6.
+
+### Storage and failure handling
+
+`TEXORYN_DOCUMENT_STORAGE_DIR` selects the private storage root (default `<data-dir>/documents`). The root is enforced as mode `0700`; stored files use mode `0600`. The service writes and hashes bounded chunks to an exclusive temporary file, flushes it, then publishes a generated UUID-hex key using an atomic no-overwrite hard link. User filenames are retained only as metadata. File operations use directory-relative generated keys and reject symlinked roots or non-regular stored entries.
+
+Upload finalizes the filesystem object before inserting the document row. A database error triggers best-effort removal of the new file; a storage-finalization error creates no row. Deletion hides the file under a private tombstone, commits the existing database cascade, then removes the tombstone. If the database delete fails, the storage service attempts to restore the file. Missing files do not prevent document deletion.
+
+The filesystem and database are not one atomic transaction. A crash after file publication but before the database commit may leave an orphan; if compensation cleanup itself fails, the API reports an error and an orphan may remain. A crash during deletion may leave a tombstone or a record requiring file recovery. There is no recovery job or reconciliation command. FastAPI's multipart parser may spool request data before the route applies the per-file byte limit; an upstream total-request limit is still advisable. The service has no authentication or ownership isolation and should remain local/private.
