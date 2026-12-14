@@ -89,6 +89,13 @@ Every dependency entry uses `provider`, `configured`, `status`, and a sanitized
   Known blockers remain PNG encoding failure, missing bundled French
   `fra.traineddata`, and `auto` requiring Arabic, French, and English trained
   data. OCR health is not inferred from text-layer health.
+- **Semantic search/index:** semantic provider state is reported separately
+  from lexical search. When disabled, it is `not_configured`; when enabled,
+  the endpoint reports configured embedding identity, whether the embedding
+  provider and vector store are locally available, whether an active verified
+  generation is ready, and counts of pending/failed indexing and cleanup
+  jobs. Checks are bounded and do not download models or generate embeddings.
+  An unavailable semantic provider does not change lexical readiness.
 
 Probes are bounded and run off the event loop. Failures produce sanitized
 statuses rather than process crashes. The detailed endpoint intentionally
@@ -115,7 +122,7 @@ provider identifiers:
       "full_text_search": {"supported": true, "configured": true, "available": true},
       "cited_rag_answers": {"supported": true, "configured": false, "available": false},
       "ocr": {"supported": false, "configured": false, "available": false},
-      "semantic_search": {"supported": false, "configured": false, "available": false},
+      "semantic_search": {"supported": true, "configured": false, "available": false},
       "hybrid_search": {"supported": false, "configured": false, "available": false},
       "document_collections": {"supported": false, "configured": false, "available": false},
       "multi_user_authentication": {"supported": false, "configured": false, "available": false}
@@ -126,7 +133,9 @@ provider identifiers:
       "parser": {"provider": "rust", "configured": false},
       "search": {"provider": "sqlite_fts", "configured": true},
       "jobs": {"provider": "database", "configured": true},
-      "llm": {"provider": null, "configured": false}
+      "llm": {"provider": null, "configured": false},
+      "embedding": {"provider": null, "configured": false},
+      "vector_store": {"provider": null, "configured": false}
     }
   }
 }
@@ -134,8 +143,9 @@ provider identifiers:
 
 The example assumes SQLite and that parser paths/OpenAI are not configured.
 For PostgreSQL, the corresponding provider entries are `postgresql` and
-`postgresql_fts`. Actual provider IDs are read from validated runtime
-settings, not selected by this endpoint.
+`postgresql_fts`. When semantic search is configured, `embedding` and
+`vector_store` identify the selected providers. Actual provider IDs are read
+from validated runtime settings, not selected by this endpoint.
 
 Each capability has three independent meanings:
 
@@ -155,9 +165,12 @@ Background processing requires database, storage, parser, and queue health;
 it does not indicate whether a worker is alive. Full-text search requires the
 database and selected search provider (SQLite FTS5 or PostgreSQL native
 full-text search). Cited answers require database/search health and local
-OpenAI configuration. Features marked unsupported are explicitly false in all
-three fields; this includes OCR, semantic/hybrid search, collections, and
-multi-user authentication.
+OpenAI configuration. Semantic search is supported but optional: it is
+configured only when enabled and available only when an active generation is
+verified, indexing/cleanup has no pending or failed work, and configured
+providers are available. Semantic readiness is independent of lexical
+readiness. Hybrid search, OCR, collections, and multi-user authentication
+remain unsupported and are false in all three fields.
 
 ## Security and limitations
 
@@ -168,4 +181,10 @@ health cannot establish remote availability without contacting OpenAI; parser
 file checks cannot establish runtime ABI compatibility. The database-backed
 queue exposes no worker registry, so worker liveness remains outside this
 milestone. The Rust parser stays the default PDF extraction provider; OCR
-recovery was not added.
+recovery was not added. Semantic checks avoid external inference requests and
+model downloads; OpenAI/Ollama/Qdrant/pgvector reachability reflects only the
+bounded local checks performed, not retrieval quality. The default BAAI/bge-m3
+Arabic/French/English evaluation passed for three same-language Paris-page
+queries using revision `5617a9f61b028005a4858fdac845db406aefb181`; each query
+ranked its corresponding page first. This limited result does not establish
+cross-language retrieval quality or broad multilingual performance.

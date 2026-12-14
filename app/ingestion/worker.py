@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import signal
+from typing import Protocol
 from uuid import uuid4
 
 from app.core.config import Settings
@@ -22,6 +23,10 @@ from app.storage.contracts import (
 logger = logging.getLogger("texoryn.worker")
 
 
+class SemanticJobRunner(Protocol):
+    async def run_once(self) -> bool: ...
+
+
 class DocumentWorker:
     """Processes one claimed job at a time; multiple processes coordinate in SQLite."""
 
@@ -32,26 +37,37 @@ class DocumentWorker:
         queue: ProcessingJobProvider,
         files: DocumentStorage,
         parser: ParserProvider,
+        semantic_index_worker: SemanticJobRunner | None = None,
     ) -> None:
         self._settings = settings
         self._queue = queue
         self._files = files
         self._parser = parser
+        self._semantic_index_worker = semantic_index_worker
         self._worker_id = uuid4().hex
+        self._prefer_semantic = False
 
     async def run_once(self) -> bool:
         """Claim and process at most one job; return whether a job was found."""
         lease_seconds = self._settings.worker_lease_seconds
         if lease_seconds is None:
             raise RuntimeError("worker lease duration is not configured")
+        if self._semantic_index_worker is not None and self._prefer_semantic:
+            if await self._semantic_index_worker.run_once():
+                self._prefer_semantic = False
+                return True
         job = self._queue.claim_next(
             worker_id=self._worker_id,
             max_attempts=self._settings.worker_max_attempts,
             lease_seconds=lease_seconds,
         )
         if job is None:
-            return False
+            if self._semantic_index_worker is None:
+                return False
+            return await self._semantic_index_worker.run_once()
         await self._process(job)
+        if self._semantic_index_worker is not None:
+            self._prefer_semantic = True
         return True
 
     async def run(self, stop_event: asyncio.Event | None = None) -> None:

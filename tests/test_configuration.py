@@ -64,6 +64,78 @@ database:
     assert settings.jobs_provider == "database"
     assert settings.llm_provider is None
     assert settings.llm_model == "gpt-4o-mini"
+    assert settings.semantic_enabled is False
+    assert settings.embedding_model is None
+    assert settings.embedding_dimension is None
+    assert settings.vector_store_provider is None
+
+
+def test_v2_semantic_defaults_resolve_only_when_enabled(tmp_path: Path) -> None:
+    path = tmp_path / "texoryn.yaml"
+    path.write_text(
+        f"""
+version: 2
+app:
+  environment: test
+  data_dir: {tmp_path / "data"}
+semantic:
+  enabled: true
+""",
+        encoding="utf-8",
+    )
+
+    settings = load_settings(path)
+
+    assert settings.semantic_enabled is True
+    assert settings.embedding_provider == "sentence-transformers"
+    assert settings.embedding_model == "BAAI/bge-m3"
+    assert settings.embedding_dimension == 1024
+    assert settings.vector_store_provider == "qdrant"
+
+
+def test_v1_rejects_new_semantic_configuration(tmp_path: Path) -> None:
+    path = tmp_path / "texoryn.yaml"
+    path.write_text("version: 1\nsemantic:\n  enabled: true\n", encoding="utf-8")
+
+    with pytest.raises(ConfigurationError, match="semantic settings require"):
+        load_settings(path)
+
+
+def test_semantic_pgvector_requires_postgresql_and_supported_dimension(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "texoryn.yaml"
+    path.write_text(
+        f"version: 2\napp:\n  data_dir: {tmp_path / 'data'}\n"
+        "semantic:\n  enabled: true\n  vector_store_provider: pgvector\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match="pgvector requires database_provider"):
+        load_settings(path)
+
+    path.write_text(
+        f"version: 2\napp:\n  data_dir: {tmp_path / 'data'}\n"
+        "semantic:\n  enabled: true\n  embedding_dimension: 4001\n"
+        "  vector_store_provider: qdrant\n",
+        encoding="utf-8",
+    )
+    settings = load_settings(path)
+    assert settings.vector_store_provider == "qdrant"
+
+
+def test_pgvector_rejects_dimensions_above_4000_when_semantic_is_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEXORYN_SEMANTIC_ENABLED", "true")
+    monkeypatch.setenv("TEXORYN_EMBEDDING_MODEL", "custom-model")
+    monkeypatch.setenv("TEXORYN_EMBEDDING_DIMENSION", "4001")
+    monkeypatch.setenv("TEXORYN_VECTOR_STORE_PROVIDER", "pgvector")
+    monkeypatch.setenv("TEXORYN_DATABASE_PROVIDER", "postgresql")
+    monkeypatch.setenv("TEXORYN_SEARCH_PROVIDER", "postgresql_fts")
+    monkeypatch.setenv("TEXORYN_DATABASE_URL", "postgresql://test:test@localhost/texoryn")
+
+    with pytest.raises(ConfigurationError, match="up to 4000"):
+        load_settings()
 
 
 def test_missing_default_config_uses_existing_application_defaults(
@@ -98,7 +170,7 @@ def test_empty_config_path_environment_variable_is_rejected(
     ("text", "message"),
     [
         ("app: {}\n", "version"),
-        ("version: 2\n", "unsupported schema version"),
+        ("version: 3\n", "unsupported schema version"),
         ("version: '1'\n", "version"),
         ("version: 1\nunknown: true\n", "unknown"),
         ("version: 1\ndatabase:\n  provider: postgres\n", "database.provider"),
@@ -285,6 +357,22 @@ def test_version_and_provider_defaults_are_explicit_and_secret_free(tmp_path: Pa
     assert loaded.jobs.provider == "database"
     assert loaded.llm.provider is None
     assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_settings_are_written_as_v2_without_semantic_secrets(tmp_path: Path) -> None:
+    settings = load_settings()
+    settings.embedding_openai_api_key = "private-embedding-key"
+    settings.qdrant_api_key = "private-qdrant-key"
+
+    config = ConfigurationFile.from_settings(settings)
+    path = write_configuration(tmp_path / "generated-v2.yaml", config)
+    loaded = read_configuration(path)
+
+    assert loaded is not None
+    assert loaded.version == 2
+    assert loaded.semantic.enabled is False
+    assert "private-embedding-key" not in path.read_text(encoding="utf-8")
+    assert "private-qdrant-key" not in path.read_text(encoding="utf-8")
 
 
 def test_api_and_worker_load_the_same_yaml_selected_adapters(

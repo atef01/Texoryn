@@ -5,12 +5,24 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, sessionmaker
+
 from app.core.config import Settings
+from app.embeddings.contracts import EmbeddingIdentity
+from app.embeddings.generations import _to_generation
+from app.embeddings.providers import SemanticProviders
 from app.ingestion.contracts import ProcessingJobProvider
 from app.parsers.contracts import ParserProvider
 from app.persistence.contracts import DatabaseProvider
 from app.search.contracts import SearchProvider
 from app.storage.contracts import DocumentStorage
+from app.storage.models import (
+    EmbeddingCleanupOutbox,
+    EmbeddingGenerationRow,
+    EmbeddingIndexJob,
+    SemanticIndexState,
+)
 
 HealthState = Literal["healthy", "unhealthy", "not_configured", "not_applicable"]
 
@@ -38,6 +50,8 @@ class SystemStatusService:
         parser: ParserProvider,
         search: SearchProvider,
         jobs: ProcessingJobProvider,
+        sessions: sessionmaker[Session] | None = None,
+        semantic_providers: SemanticProviders | None = None,
         probe_timeout_seconds: float = 0.75,
     ) -> None:
         self._settings = settings
@@ -46,6 +60,8 @@ class SystemStatusService:
         self._parser = parser
         self._search = search
         self._jobs = jobs
+        self._sessions = sessions
+        self._semantic_providers = semantic_providers
         self._probe_timeout_seconds = probe_timeout_seconds
         self._parser_configured = (
             settings.parser_executable is not None and settings.pdfium_dir is not None
@@ -74,7 +90,7 @@ class SystemStatusService:
 
     async def check_dependencies(self) -> dict[str, DependencyStatus]:
         """Probe configured local providers; never contact external services."""
-        parser_status, llm_status = await asyncio.gather(
+        parser_status, llm_status, semantic_health = await asyncio.gather(
             self._probe(
                 self._settings.parser_provider,
                 self._parser_configured,
@@ -82,6 +98,7 @@ class SystemStatusService:
                 not_configured_message="Parser executable and PDFium paths are not configured.",
             ),
             self._llm_status(),
+            self._semantic_health(),
         )
         database_status, storage_status, search_status, jobs_status = await asyncio.gather(
             self._probe(
@@ -120,6 +137,8 @@ class SystemStatusService:
                 status="not_applicable",
                 message="OCR is disabled; its runtime and trained-data blockers are unresolved.",
             ),
+            "semantic_search": semantic_health[0],
+            "semantic_index": semantic_health[1],
         }
 
     async def discover_capabilities(self) -> dict[str, object]:
@@ -131,6 +150,8 @@ class SystemStatusService:
         search_available = dependencies["search"].status == "healthy"
         jobs_available = dependencies["jobs"].status == "healthy"
         llm_configured = dependencies["llm"].configured
+        semantic_configured = dependencies["semantic_search"].configured
+        semantic_available = dependencies["semantic_search"].status == "healthy"
 
         capabilities = {
             "document_upload": _capability(
@@ -164,7 +185,10 @@ class SystemStatusService:
                 available=database_available and search_available and llm_configured,
             ),
             "ocr": _capability(supported=False, configured=False, available=False),
-            "semantic_search": _capability(supported=False, configured=False, available=False),
+            "semantic_search": _capability(
+                configured=semantic_configured,
+                available=semantic_available,
+            ),
             "hybrid_search": _capability(supported=False, configured=False, available=False),
             "document_collections": _capability(
                 supported=False,
@@ -202,6 +226,14 @@ class SystemStatusService:
                 "provider": self._settings.llm_provider,
                 "configured": llm_configured,
             },
+            "embedding": {
+                "provider": self._settings.embedding_provider if semantic_configured else None,
+                "configured": semantic_configured,
+            },
+            "vector_store": {
+                "provider": self._settings.vector_store_provider if semantic_configured else None,
+                "configured": semantic_configured,
+            },
         }
         return {"version": 1, "capabilities": capabilities, "providers": providers}
 
@@ -225,6 +257,204 @@ class SystemStatusService:
             configured=True,
             status="not_applicable",
             message="External provider reachability is not checked by this endpoint.",
+        )
+
+    async def _semantic_health(self) -> tuple[DependencyStatus, dict[str, object]]:
+        if not self._settings.semantic_enabled:
+            details = _empty_semantic_report(self._settings)
+            return (
+                DependencyStatus(
+                    provider=None,
+                    configured=False,
+                    status="not_configured",
+                    message="Semantic search is disabled.",
+                ),
+                details,
+            )
+        if self._sessions is None:
+            details = _empty_semantic_report(self._settings, enabled=True)
+            return (
+                DependencyStatus(
+                    provider=self._settings.vector_store_provider,
+                    configured=True,
+                    status="unhealthy",
+                    message="Semantic index state is unavailable.",
+                ),
+                details,
+            )
+        try:
+            details = await asyncio.wait_for(
+                asyncio.to_thread(self._read_semantic_report),
+                timeout=self._probe_timeout_seconds,
+            )
+        except TimeoutError:
+            details = _empty_semantic_report(self._settings, enabled=True)
+            details["message"] = "Semantic index health check timed out."
+            return (
+                DependencyStatus(
+                    provider=self._settings.vector_store_provider,
+                    configured=True,
+                    status="unhealthy",
+                    message="Semantic index health check timed out.",
+                ),
+                details,
+            )
+        except Exception:
+            details = _empty_semantic_report(self._settings, enabled=True)
+            details["message"] = _UNHEALTHY_MESSAGE
+            return (
+                DependencyStatus(
+                    provider=self._settings.vector_store_provider,
+                    configured=True,
+                    status="unhealthy",
+                    message=_UNHEALTHY_MESSAGE,
+                ),
+                details,
+            )
+
+        ready = bool(details["index_ready"])
+        status: HealthState = "healthy" if ready else "unhealthy"
+        message = str(details["message"])
+        return (
+            DependencyStatus(
+                provider=details["vector_store_provider"],  # type: ignore[arg-type]
+                configured=True,
+                status=status,
+                message=message,
+            ),
+            details,
+        )
+
+    def _read_semantic_report(self) -> dict[str, object]:
+        if self._sessions is None:
+            raise RuntimeError("semantic session factory is not available")
+        with self._sessions() as session:
+            state = session.get(SemanticIndexState, 1)
+            active = (
+                session.get(EmbeddingGenerationRow, state.active_generation_id)
+                if state is not None and state.active_generation_id is not None
+                else None
+            )
+            managed_ids = (
+                tuple(
+                    generation_id
+                    for generation_id in (
+                        state.active_generation_id,
+                        state.staging_generation_id,
+                        state.rollback_generation_id,
+                    )
+                    if generation_id is not None
+                )
+                if state is not None
+                else ()
+            )
+            pending_index = self._count_rows(
+                session,
+                EmbeddingIndexJob,
+                EmbeddingIndexJob.status.in_(("queued", "processing")),
+                managed_ids,
+            )
+            failed_index = self._count_rows(
+                session,
+                EmbeddingIndexJob,
+                EmbeddingIndexJob.status == "failed",
+                managed_ids,
+            )
+            pending_cleanup = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(EmbeddingCleanupOutbox)
+                    .where(EmbeddingCleanupOutbox.status.in_(("queued", "processing")))
+                )
+                or 0
+            )
+            failed_cleanup = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(EmbeddingCleanupOutbox)
+                    .where(EmbeddingCleanupOutbox.status == "failed")
+                )
+                or 0
+            )
+            active_ready = active is not None and active.state == "active"
+            expected_count = active.expected_page_count if active is not None else 0
+            indexed_count = active.indexed_page_count if active is not None else 0
+            identity = (
+                EmbeddingIdentity(
+                    provider=active.embedding_provider,
+                    model=active.embedding_model,
+                    dimension=active.embedding_dimension,
+                    normalization=active.normalization,
+                    preprocessing_version=active.preprocessing_version,
+                    endpoint=active.embedding_endpoint,
+                    device=active.embedding_device,
+                )
+                if active is not None
+                else _configured_embedding_identity(self._settings)
+            )
+            vector_provider = (
+                active.vector_store_provider
+                if active is not None
+                else self._settings.vector_store_provider
+            )
+            generation = _to_generation(active) if active is not None else None
+
+        embedding_available: bool | None = None
+        vector_store_available: bool | None = None
+        if self._semantic_providers is not None and identity is not None:
+            embedding_available = self._semantic_providers.embedding(identity).check_available()
+            if generation is not None:
+                vector_store_available = self._semantic_providers.vector_store(
+                    generation
+                ).check_available()
+        ready = bool(
+            active_ready
+            and pending_index == 0
+            and failed_index == 0
+            and pending_cleanup == 0
+            and failed_cleanup == 0
+            and embedding_available is True
+            and vector_store_available is True
+        )
+        if not active_ready:
+            message = "No active semantic index generation is ready."
+        elif pending_index or pending_cleanup:
+            message = "Semantic indexing or vector cleanup work is pending."
+        elif failed_index or failed_cleanup:
+            message = "Semantic indexing or vector cleanup has failed work."
+        elif embedding_available is False or vector_store_available is False:
+            message = "A configured embedding or vector-store provider is unavailable."
+        else:
+            message = "Active semantic index and configured providers are ready."
+        return {
+            "enabled": True,
+            "embedding_provider": identity.provider,
+            "embedding_model": identity.model,
+            "embedding_dimension": identity.dimension,
+            "embedding_available": embedding_available,
+            "vector_store_provider": vector_provider,
+            "vector_store_available": vector_store_available,
+            "index_ready": ready,
+            "expected_page_count": expected_count,
+            "indexed_page_count": indexed_count,
+            "pending_index_jobs": pending_index,
+            "failed_index_jobs": failed_index,
+            "pending_cleanup_jobs": pending_cleanup,
+            "failed_cleanup_jobs": failed_cleanup,
+            "message": message,
+        }
+
+    @staticmethod
+    def _count_rows(session, model, status_clause, generation_ids: tuple[str, ...]) -> int:
+        if not generation_ids:
+            return 0
+        return int(
+            session.scalar(
+                select(func.count())
+                .select_from(model)
+                .where(model.generation_id.in_(generation_ids), status_clause)
+            )
+            or 0
         )
 
     def _check_database(self) -> bool:
@@ -290,4 +520,50 @@ def _capability(
         "supported": supported,
         "configured": configured,
         "available": available,
+    }
+
+
+def _configured_embedding_identity(settings: Settings) -> EmbeddingIdentity | None:
+    if settings.embedding_model is None or settings.embedding_dimension is None:
+        return None
+    return EmbeddingIdentity(
+        provider=settings.embedding_provider,
+        model=settings.embedding_model,
+        dimension=settings.embedding_dimension,
+        endpoint=(
+            settings.ollama_url.rstrip("/") if settings.embedding_provider == "ollama" else None
+        ),
+        device=(
+            settings.embedding_device
+            if settings.embedding_provider == "sentence-transformers"
+            else None
+        ),
+    )
+
+
+def _empty_semantic_report(
+    settings: Settings,
+    *,
+    enabled: bool = False,
+) -> dict[str, object]:
+    return {
+        "enabled": enabled,
+        "embedding_provider": settings.embedding_provider if enabled else None,
+        "embedding_model": settings.embedding_model if enabled else None,
+        "embedding_dimension": settings.embedding_dimension if enabled else None,
+        "embedding_available": None,
+        "vector_store_provider": settings.vector_store_provider if enabled else None,
+        "vector_store_available": None,
+        "index_ready": False,
+        "expected_page_count": 0,
+        "indexed_page_count": 0,
+        "pending_index_jobs": 0,
+        "failed_index_jobs": 0,
+        "pending_cleanup_jobs": 0,
+        "failed_cleanup_jobs": 0,
+        "message": (
+            "Semantic search is disabled."
+            if not enabled
+            else "Semantic index state is unavailable."
+        ),
     }

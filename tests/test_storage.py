@@ -306,7 +306,7 @@ def test_page_replacement_rolls_back_after_database_failure(
     service.transition_status(document_id, DocumentStatus.PROCESSING)
     with engine.begin() as connection:
         connection.exec_driver_sql(
-            "CREATE TRIGGER reject_page_insert BEFORE INSERT ON document_pages "
+            "CREATE TRIGGER reject_page_update BEFORE UPDATE ON document_pages "
             "BEGIN SELECT RAISE(ABORT, 'simulated failure'); END"
         )
 
@@ -329,7 +329,7 @@ def test_page_replacement_rolls_back_after_database_failure(
             == 0
         )
     with engine.begin() as connection:
-        connection.exec_driver_sql("DROP TRIGGER reject_page_insert")
+        connection.exec_driver_sql("DROP TRIGGER reject_page_update")
 
 
 def test_reprocessing_replaces_pages_atomically(
@@ -337,10 +337,13 @@ def test_reprocessing_replaces_pages_atomically(
 ) -> None:
     service = _service(database)
     document_id = _complete_document(service, "old page")
+    original_page_id = service.get_pages(document_id)[0].id
     service.transition_status(document_id, DocumentStatus.QUEUED)
     service.transition_status(document_id, DocumentStatus.PROCESSING)
     service.save_extracted_pages(document_id, _pages("new page", ""))
-    assert [page.text for page in service.get_pages(document_id)] == ["new page", ""]
+    pages = service.get_pages(document_id)
+    assert [page.text for page in pages] == ["new page", ""]
+    assert pages[0].id == original_page_id
     assert service.get_document(document_id).page_count == 2
 
 

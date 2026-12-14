@@ -214,6 +214,8 @@ def test_health_and_capabilities_are_sanitized_read_only_and_offline(
     assert dependency_data["llm"]["status"] == "not_applicable"
     assert dependency_data["text_layer"]["status"] == "healthy"
     assert dependency_data["ocr"]["status"] == "not_applicable"
+    assert dependency_data["semantic_search"]["status"] == "not_configured"
+    assert dependency_data["semantic_index"]["enabled"] is False
 
     report = capabilities.json()["data"]
     assert report["version"] == 1
@@ -225,9 +227,13 @@ def test_health_and_capabilities_are_sanitized_read_only_and_offline(
         "available": True,
     }
     assert report["capabilities"]["cited_rag_answers"]["available"] is True
+    assert report["capabilities"]["semantic_search"] == {
+        "supported": True,
+        "configured": False,
+        "available": False,
+    }
     for unsupported in (
         "ocr",
-        "semantic_search",
         "hybrid_search",
         "document_collections",
         "multi_user_authentication",

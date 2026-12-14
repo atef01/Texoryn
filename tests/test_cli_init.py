@@ -40,10 +40,11 @@ def test_non_interactive_init_writes_loadable_secret_free_defaults(
     settings = load_settings(config_path)
 
     assert config is not None
-    assert config.version == 1
+    assert config.version == 2
     assert config.database.provider == "sqlite"
     assert config.parser.provider == "rust"
     assert config.llm.provider is None
+    assert config.semantic.enabled is False
     assert settings.environment == "development"
     assert settings.database_path == Path.home() / ".local/share/texoryn/texoryn.sqlite3"
     assert "never-write-this" not in config_path.read_text(encoding="utf-8")
@@ -68,6 +69,46 @@ def test_non_interactive_init_supports_openai_without_writing_a_secret(
     assert settings.llm_api_key is None
 
 
+def test_non_interactive_init_can_enable_default_semantic_search(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    main(["init", "--non-interactive", "--semantic-search"])
+
+    config = read_configuration(tmp_path / "texoryn.yaml")
+    settings = load_settings(tmp_path / "texoryn.yaml")
+    assert config is not None
+    assert config.version == 2
+    assert config.semantic.enabled is True
+    assert settings.embedding_model == "BAAI/bge-m3"
+    assert settings.embedding_dimension == 1024
+    assert settings.vector_store_provider == "qdrant"
+
+
+def test_non_interactive_init_requires_openai_embedding_model_and_dimension(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(SystemExit, match="2"):
+        main(
+            [
+                "init",
+                "--non-interactive",
+                "--semantic-search",
+                "--embedding-provider",
+                "openai",
+            ]
+        )
+
+    assert not (tmp_path / "texoryn.yaml").exists()
+    assert "explicit embedding model" in capsys.readouterr().err
+
+
 def test_interactive_init_prompts_and_accepts_defaults(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -79,7 +120,7 @@ def test_interactive_init_prompts_and_accepts_defaults(
             return True
 
     monkeypatch.setattr(sys, "stdin", InteractiveStdin(""))
-    answers = iter(("", "", "", "openai", "", ""))
+    answers = iter(("", "", "", "openai", "", "", ""))
     monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
 
     main(["init"])

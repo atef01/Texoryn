@@ -22,6 +22,16 @@ dev = [
     "pytest>=8,<9",
     "ruff>=0.9,<1",
 ]
+embedding-local = [
+    "sentence-transformers>=3.3,<6",
+]
+vector-qdrant = [
+    "qdrant-client>=1.12,<2",
+]
+semantic = [
+    "sentence-transformers>=3.3,<6",
+    "qdrant-client>=1.12,<2",
+]
 
 [project.scripts]
 texoryn = "app.__main__:main"

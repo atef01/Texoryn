@@ -5,10 +5,16 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, select
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.embeddings.indexing import (
+    enqueue_document_cleanup,
+    enqueue_document_indexing,
+    enqueue_page_cleanup,
+    lock_semantic_index_state,
+)
 from app.parsers.models import ExtractedPage, ParserLanguage
 from app.persistence.contracts import (
     DocumentBusyError,
@@ -198,6 +204,10 @@ class DocumentService(DocumentRepository):
                     raise DocumentNotFoundError("document was not found")
                 if document.status in {DocumentStatus.QUEUED, DocumentStatus.PROCESSING}:
                     raise DocumentBusyError("document processing is active")
+                state = lock_semantic_index_state(session)
+                state.page_epoch += 1
+                state.updated_at = datetime.now(UTC)
+                enqueue_document_cleanup(session, identifier)
                 session.delete(document)
                 session.flush()
         except SQLAlchemyError:
@@ -292,18 +302,37 @@ def persist_extracted_pages(
         raise DocumentNotFoundError("document was not found")
     if document.status != DocumentStatus.PROCESSING:
         raise InvalidStatusTransitionError("pages can only be saved while a document is processing")
-    session.execute(delete(DocumentPage).where(DocumentPage.document_id == document_id))
-    session.add_all(
-        DocumentPage(
-            document_id=document_id,
-            page_number=page.page,
-            text=page.text,
-            text_norm=page.text_norm,
-            language=page.language,
-            extractor=page.extractor,
+    state = lock_semantic_index_state(session)
+    state.page_epoch += 1
+    state.updated_at = datetime.now(UTC)
+    existing_pages = {
+        page.page_number: page
+        for page in session.scalars(
+            select(DocumentPage).where(DocumentPage.document_id == document_id)
         )
-        for page in page_data
-    )
+    }
+    deleted_page_ids: list[str] = []
+    for parsed_page in page_data:
+        stored_page = existing_pages.pop(parsed_page.page, None)
+        if stored_page is None:
+            stored_page = DocumentPage(
+                document_id=document_id,
+                page_number=parsed_page.page,
+                text=parsed_page.text,
+                text_norm=parsed_page.text_norm,
+                language=parsed_page.language,
+                extractor=parsed_page.extractor,
+            )
+            session.add(stored_page)
+        else:
+            stored_page.text = parsed_page.text
+            stored_page.text_norm = parsed_page.text_norm
+            stored_page.language = parsed_page.language
+            stored_page.extractor = parsed_page.extractor
+    for stale_page in existing_pages.values():
+        deleted_page_ids.append(stale_page.id)
+        session.delete(stale_page)
+    enqueue_page_cleanup(session, document_id, tuple(deleted_page_ids))
     now = datetime.now(UTC)
     document.page_count = len(page_data)
     document.language = language
@@ -313,4 +342,9 @@ def persist_extracted_pages(
     document.updated_at = now
     document.error_code = None
     session.flush()
+    enqueue_document_indexing(
+        session,
+        document_id,
+        page_epoch=state.page_epoch,
+    )
     return document

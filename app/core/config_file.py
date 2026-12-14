@@ -14,13 +14,14 @@ from pydantic import (
     StrictStr,
     ValidationError,
     field_validator,
+    model_validator,
 )
 
 if TYPE_CHECKING:
     from app.core.config import Settings
 
 CONFIG_FILENAME = "texoryn.yaml"
-CONFIG_VERSION = 1
+CONFIG_VERSION = 2
 MAX_CONFIG_BYTES = 1024 * 1024
 
 Environment = Literal["development", "test", "production"]
@@ -126,8 +127,25 @@ class LlmFileConfig(_ConfigModel):
     max_output_tokens: int = Field(default=1024, strict=True, ge=64, le=4096)
 
 
+class SemanticFileConfig(_ConfigModel):
+    enabled: bool = False
+    embedding_provider: Literal["sentence-transformers", "openai", "ollama"] = (
+        "sentence-transformers"
+    )
+    embedding_model: StrictStr | None = Field(default=None, min_length=1, max_length=256)
+    embedding_dimension: int | None = Field(default=None, strict=True, ge=1)
+    device: Literal["cpu", "cuda", "mps", "auto"] = "cpu"
+    batch_size: int = Field(default=32, strict=True, ge=1, le=256)
+    timeout_seconds: float = Field(default=30.0, strict=True, ge=1, le=300)
+    max_retries: int = Field(default=5, strict=True, ge=1, le=20)
+    vector_store_provider: Literal["pgvector", "qdrant"] | None = None
+    qdrant_url: StrictStr = Field(default="http://127.0.0.1:6333", min_length=1, max_length=2048)
+    qdrant_timeout_seconds: float = Field(default=5.0, strict=True, ge=0.1, le=60)
+    ollama_url: StrictStr = Field(default="http://127.0.0.1:11434", min_length=1, max_length=2048)
+
+
 class ConfigurationFile(_ConfigModel):
-    """Schema v1. Secrets are deliberately not representable in this model."""
+    """Schema v2; v1 files remain readable and secrets are never representable."""
 
     version: StrictInt
     app: AppFileConfig = Field(default_factory=AppFileConfig)
@@ -138,13 +156,22 @@ class ConfigurationFile(_ConfigModel):
     jobs: JobsFileConfig = Field(default_factory=JobsFileConfig)
     rag: RagFileConfig = Field(default_factory=RagFileConfig)
     llm: LlmFileConfig = Field(default_factory=LlmFileConfig)
+    semantic: SemanticFileConfig = Field(default_factory=SemanticFileConfig)
 
     @field_validator("version")
     @classmethod
     def require_supported_version(cls, value: int) -> int:
-        if value != CONFIG_VERSION:
-            raise ValueError("unsupported schema version; this application supports version 1")
+        if value not in {1, CONFIG_VERSION}:
+            raise ValueError(
+                "unsupported schema version; this application supports versions 1 and 2"
+            )
         return value
+
+    @model_validator(mode="after")
+    def require_v2_for_semantic_settings(self) -> "ConfigurationFile":
+        if self.version == 1 and self.semantic != SemanticFileConfig():
+            raise ValueError("semantic settings require configuration schema version 2")
+        return self
 
     def to_settings_values(self) -> dict[str, object]:
         """Map schema values to the existing settings names and defaults."""
@@ -176,6 +203,18 @@ class ConfigurationFile(_ConfigModel):
             "llm_model": self.llm.model,
             "llm_timeout_seconds": self.llm.timeout_seconds,
             "llm_max_output_tokens": self.llm.max_output_tokens,
+            "semantic_enabled": self.semantic.enabled,
+            "embedding_provider": self.semantic.embedding_provider,
+            "embedding_model": self.semantic.embedding_model,
+            "embedding_dimension": self.semantic.embedding_dimension,
+            "embedding_device": self.semantic.device,
+            "embedding_batch_size": self.semantic.batch_size,
+            "embedding_timeout_seconds": self.semantic.timeout_seconds,
+            "embedding_max_retries": self.semantic.max_retries,
+            "vector_store_provider": self.semantic.vector_store_provider,
+            "qdrant_url": self.semantic.qdrant_url,
+            "qdrant_timeout_seconds": self.semantic.qdrant_timeout_seconds,
+            "ollama_url": self.semantic.ollama_url,
         }
 
     @classmethod
@@ -223,6 +262,20 @@ class ConfigurationFile(_ConfigModel):
                 model=settings.llm_model,
                 timeout_seconds=settings.llm_timeout_seconds,
                 max_output_tokens=settings.llm_max_output_tokens,
+            ),
+            semantic=SemanticFileConfig(
+                enabled=settings.semantic_enabled,
+                embedding_provider=settings.embedding_provider,
+                embedding_model=settings.embedding_model,
+                embedding_dimension=settings.embedding_dimension,
+                device=settings.embedding_device,
+                batch_size=settings.embedding_batch_size,
+                timeout_seconds=settings.embedding_timeout_seconds,
+                max_retries=settings.embedding_max_retries,
+                vector_store_provider=settings.vector_store_provider,
+                qdrant_url=settings.qdrant_url,
+                qdrant_timeout_seconds=settings.qdrant_timeout_seconds,
+                ollama_url=settings.ollama_url,
             ),
         )
 

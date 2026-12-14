@@ -2,7 +2,9 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
+
+SearchMode = Literal["lexical", "semantic"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +24,7 @@ class SearchRequest:
     filters: SearchFilters = field(default_factory=SearchFilters)
     pagination: PaginationRequest = field(default_factory=PaginationRequest)
     page_text_max_chars: int = 0
+    mode: SearchMode = "lexical"
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,3 +127,10 @@ class SearchProvider(Protocol):
     def capabilities(self) -> SearchCapabilities: ...
 
     def retrieve(self, request: SearchRequest) -> SearchPage: ...
+
+
+@runtime_checkable
+class SemanticRetrieval(Protocol):
+    """Optional asynchronous semantic retrieval strategy."""
+
+    async def retrieve(self, request: SearchRequest) -> SearchPage: ...

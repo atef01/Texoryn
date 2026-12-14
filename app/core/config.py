@@ -32,6 +32,8 @@ ParserProviderName = Literal["rust"]
 SearchProviderName = Literal["sqlite_fts", "postgresql_fts"]
 JobsProviderName = Literal["database"]
 LLMProviderName = Literal["openai"]
+EmbeddingProviderName = Literal["sentence-transformers", "openai", "ollama"]
+VectorStoreProviderName = Literal["pgvector", "qdrant"]
 
 
 class Settings(BaseSettings):
@@ -76,6 +78,20 @@ class Settings(BaseSettings):
     llm_api_key: SecretStr | None = None
     llm_timeout_seconds: float = Field(default=30.0, ge=1, le=120)
     llm_max_output_tokens: int = Field(default=1024, ge=64, le=4096)
+    semantic_enabled: bool = False
+    embedding_provider: EmbeddingProviderName = "sentence-transformers"
+    embedding_model: str | None = Field(default=None, min_length=1, max_length=256)
+    embedding_dimension: int | None = Field(default=None, ge=1)
+    embedding_device: Literal["cpu", "cuda", "mps", "auto"] = "cpu"
+    embedding_batch_size: int = Field(default=32, ge=1, le=256)
+    embedding_timeout_seconds: float = Field(default=30.0, ge=1, le=300)
+    embedding_max_retries: int = Field(default=5, ge=1, le=20)
+    vector_store_provider: VectorStoreProviderName | None = None
+    qdrant_url: str = Field(default="http://127.0.0.1:6333", min_length=1, max_length=2048)
+    qdrant_timeout_seconds: float = Field(default=5.0, ge=0.1, le=60)
+    embedding_openai_api_key: SecretStr | None = None
+    qdrant_api_key: SecretStr | None = None
+    ollama_url: str = Field(default="http://127.0.0.1:11434", min_length=1, max_length=2048)
 
     @field_validator(
         "data_dir",
@@ -122,6 +138,40 @@ class Settings(BaseSettings):
                 raise ValueError("TEXORYN_DATABASE_URL is only valid for PostgreSQL")
             if self.search_provider != "sqlite_fts":
                 raise ValueError("SQLite requires search_provider=sqlite_fts")
+        if self.semantic_enabled:
+            if self.embedding_model is None:
+                if self.embedding_provider == "sentence-transformers":
+                    self.embedding_model = "BAAI/bge-m3"
+                else:
+                    raise ValueError(
+                        "semantic search requires an explicit embedding model for "
+                        f"provider {self.embedding_provider}"
+                    )
+            if self.embedding_dimension is None:
+                if (
+                    self.embedding_provider == "sentence-transformers"
+                    and self.embedding_model == "BAAI/bge-m3"
+                ):
+                    self.embedding_dimension = 1024
+                else:
+                    raise ValueError(
+                        "semantic search requires an explicit embedding dimension for "
+                        f"model {self.embedding_model}"
+                    )
+            if self.vector_store_provider is None:
+                self.vector_store_provider = (
+                    "pgvector" if self.database_provider == "postgresql" else "qdrant"
+                )
+            if self.vector_store_provider == "pgvector":
+                if self.database_provider != "postgresql":
+                    raise ValueError("pgvector requires database_provider=postgresql")
+                if self.embedding_dimension > 4000:
+                    raise ValueError(
+                        "pgvector supports indexed embedding dimensions up to 4000; "
+                        "select Qdrant for larger dimensions"
+                    )
+            self._validate_service_url(self.qdrant_url, "qdrant_url")
+            self._validate_service_url(self.ollama_url, "ollama_url")
         if self.worker_lease_seconds is None:
             self.worker_lease_seconds = self.parser_timeout_seconds + 60
         elif self.worker_lease_seconds <= self.parser_timeout_seconds + 1:
@@ -151,6 +201,23 @@ class Settings(BaseSettings):
                 )
 
         return self
+
+    @staticmethod
+    def _validate_service_url(value: str, field_name: str) -> None:
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(
+                f"{field_name} must be an absolute HTTP(S) URL without credentials or query data"
+            )
 
     @property
     def api_docs_enabled(self) -> bool:

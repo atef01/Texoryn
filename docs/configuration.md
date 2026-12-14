@@ -14,14 +14,13 @@ checks `./texoryn.yaml`; if that default file is absent, existing application
 defaults are used. A selected but missing file is an error. `.env` files are
 not loaded implicitly.
 
-## Schema version 1
+## Schema version 1 (legacy)
 
-`version` is required and must be the integer `1`. Unknown versions, fields,
+Version 1 remains readable for compatibility. Unknown versions, fields,
 provider identifiers, invalid types, duplicate YAML keys, and invalid values
 are rejected before API or worker resources are constructed. Paths use the
 existing absolute-path validation. YAML files larger than 1 MiB are rejected.
-There is no automatic configuration migration; a future version must be
-handled explicitly.
+Loading a version 1 file does not rewrite it; `texoryn init` writes version 2.
 
 ```yaml
 version: 1
@@ -70,6 +69,63 @@ llm:
   max_output_tokens: 1024
 ```
 
+## Schema version 2 and semantic search
+
+Version 2 adds an optional `semantic` section. Semantic search is disabled by
+default; when disabled, model credentials and vector services are not required
+or contacted. Example local defaults:
+
+```yaml
+version: 2
+semantic:
+  enabled: true
+  embedding_provider: sentence-transformers
+  embedding_model: BAAI/bge-m3
+  embedding_dimension: 1024
+  device: cpu
+  batch_size: 32
+  timeout_seconds: 30.0
+  max_retries: 5
+  vector_store_provider: qdrant
+  qdrant_url: http://127.0.0.1:6333
+  qdrant_timeout_seconds: 5.0
+  ollama_url: http://127.0.0.1:11434
+```
+
+The sentence-transformers provider and BAAI/bge-m3 model (1024-dimensional
+output) are the defaults when semantic search is explicitly enabled. The
+model loads lazily on the first semantic request or indexing job. Install the
+`embedding-local` optional dependency for that runtime. OpenAI and Ollama
+providers require an explicit model and dimension; their responses are checked
+for the configured dimension, finite numeric values, and nonzero norm.
+`TEXORYN_EMBEDDING_OPENAI_API_KEY` is environment-only. Ollama uses
+`TEXORYN_OLLAMA_URL`; Texoryn does not install or start Ollama.
+
+The vector-store provider defaults to `pgvector` with PostgreSQL and `qdrant`
+with SQLite. Qdrant may also be selected with PostgreSQL. pgvector is rejected
+with SQLite and supports indexed dimensions up to 4000; select Qdrant above
+that limit. pgvector reuses the configured PostgreSQL database and requires
+the pgvector extension. Install the `vector-qdrant` optional dependency for
+Qdrant; configure `TEXORYN_QDRANT_URL` and, if required,
+`TEXORYN_QDRANT_API_KEY` through the process environment. Credentials and
+the PostgreSQL connection URL are never stored in YAML; Qdrant and Ollama
+service base URLs are non-secret settings and may be configured there.
+Selecting a provider does not start or provision its external service.
+
+`texoryn init --semantic-search` exposes the implemented provider choices;
+`--no-semantic-search` keeps the default lexical-only configuration. The
+interactive wizard asks for embedding provider/model/dimension and vector
+store only when semantic search is enabled. Existing files are never
+overwritten. Environment variables override YAML as before.
+
+The initial indexing generation is created explicitly with
+`texoryn embeddings stage`. The worker indexes persisted completed pages in
+bounded batches. Use `texoryn embeddings status`, `retry`,
+`rollback`, `discard-staging`, and `prune --generation-id <id>` to inspect and
+operate recoverably. A model/provider/dimension change does not overwrite the
+active vectors; staging, coverage verification, and activation happen as a
+separate generation.
+
 The example shows the schema fields and defaults. A SQLite `database.path`
 and storage paths derive from `app.data_dir`; PostgreSQL connection details
 are not stored in YAML. `null` `jobs.lease_seconds` derives from the parser
@@ -90,6 +146,8 @@ Only current adapters can be selected. Provider identifiers are fixed:
 | `search.provider` | `sqlite_fts`, `postgresql_fts` | Must match the selected database provider. |
 | `jobs.provider` | `database` | Durable queue stored in the selected relational database. |
 | `llm.provider` | `null`, `openai` | Optional OpenAI integration; secrets are environment-only. |
+| `semantic.embedding_provider` | `sentence-transformers`, `openai`, `ollama` | Used only when `semantic.enabled` is true. |
+| `semantic.vector_store_provider` | `pgvector`, `qdrant` | Defaults from the relational database provider when semantic mode is enabled. |
 
 `app.environment` accepts `development`, `test`, or `production`.
 `app.log_level` accepts `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`.
@@ -134,11 +192,24 @@ All non-secret runtime settings can be written to YAML:
 | `llm.model` | `TEXORYN_LLM_MODEL` | `gpt-4o-mini` |
 | `llm.timeout_seconds` | `TEXORYN_LLM_TIMEOUT_SECONDS` | `30` |
 | `llm.max_output_tokens` | `TEXORYN_LLM_MAX_OUTPUT_TOKENS` | `1024` |
+| `semantic.enabled` | `TEXORYN_SEMANTIC_ENABLED` | `false` |
+| `semantic.embedding_provider` | `TEXORYN_EMBEDDING_PROVIDER` | `sentence-transformers` |
+| `semantic.embedding_model` | `TEXORYN_EMBEDDING_MODEL` | `BAAI/bge-m3` when enabled |
+| `semantic.embedding_dimension` | `TEXORYN_EMBEDDING_DIMENSION` | `1024` for default model |
+| `semantic.device` | `TEXORYN_EMBEDDING_DEVICE` | `cpu` |
+| `semantic.batch_size` | `TEXORYN_EMBEDDING_BATCH_SIZE` | `32` |
+| `semantic.timeout_seconds` | `TEXORYN_EMBEDDING_TIMEOUT_SECONDS` | `30` |
+| `semantic.max_retries` | `TEXORYN_EMBEDDING_MAX_RETRIES` | `5` |
+| `semantic.vector_store_provider` | `TEXORYN_VECTOR_STORE_PROVIDER` | Database-dependent when enabled |
+| `semantic.qdrant_url` | `TEXORYN_QDRANT_URL` | `http://127.0.0.1:6333` |
+| `semantic.qdrant_timeout_seconds` | `TEXORYN_QDRANT_TIMEOUT_SECONDS` | `5` |
+| `semantic.ollama_url` | `TEXORYN_OLLAMA_URL` | `http://127.0.0.1:11434` |
 
-`TEXORYN_LLM_API_KEY` is deliberately not a YAML field. Environment variables
-continue to override YAML so existing deployments remain compatible. The
-environment-only `TEXORYN_CONFIG` variable chooses the configuration file and
-is not an application setting.
+`TEXORYN_LLM_API_KEY`, `TEXORYN_EMBEDDING_OPENAI_API_KEY`, and
+`TEXORYN_QDRANT_API_KEY` are deliberately not YAML fields. Environment
+variables continue to override YAML so existing deployments remain
+compatible. The environment-only `TEXORYN_CONFIG` variable chooses the
+configuration file and is not an application setting.
 
 For PostgreSQL, configure the YAML providers explicitly:
 
@@ -157,9 +228,10 @@ SQLite continues to use `TEXORYN_DATABASE_PATH`; that setting is not used by
 PostgreSQL.
 
 The validated `database.provider`, `storage.provider`, `parser.provider`,
-`search.provider`, `jobs.provider`, and `llm.provider` values are exposed by
-`/api/v1/capabilities`. Environment overrides cannot select unsupported
-providers or a search backend incompatible with the database.
+`search.provider`, `jobs.provider`, `llm.provider`, embedding provider, and
+vector-store provider are exposed by `/api/v1/capabilities`. Environment
+overrides cannot select unsupported providers or an incompatible database /
+vector-store combination.
 
 ## Secrets and generated files
 
@@ -184,8 +256,9 @@ texoryn init
 ```
 
 The wizard presents SQLite (the default) and PostgreSQL, prompts for
-environment, data directory and optional OpenAI selection, and optionally
-accepts parser runtime paths. It writes the matching
+environment, data directory, optional OpenAI generation, optional semantic
+search and its supported providers, and optional parser runtime paths. It
+writes the matching
 `sqlite`/`sqlite_fts` or `postgresql`/`postgresql_fts` provider pair. The
 wizard never prompts for or writes connection credentials; set
 `TEXORYN_DATABASE_URL` separately.
@@ -229,9 +302,10 @@ PostgreSQL support and its tested version range are subject to the real-service
 integration validation recorded in [`postgresql.md`](postgresql.md).
 Provider selection does not migrate data between databases. Alternative
 parsers, object storage, brokers, vector databases, embeddings, other LLMs,
-frontend integrations, and orchestration frameworks remain unsupported.
-Configuration does not enable OCR; the worker continues to invoke the Rust
-parser with OCR disabled.
+frontend integrations, and orchestration frameworks remain unsupported
+outside the explicitly listed semantic providers. Hybrid retrieval,
+reranking, and query transformation are not implemented. Configuration does
+not enable OCR; the worker continues to invoke the Rust parser with OCR disabled.
 
 Health and capability endpoint semantics, including the distinction between
 configuration and runtime availability, are documented in

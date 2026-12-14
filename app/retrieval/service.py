@@ -18,6 +18,7 @@ from app.retrieval.models import AnswerCitation, AnswerResult, Question, Retriev
 from app.search.contracts import (
     PaginationRequest,
     SearchFilters,
+    SearchMode,
     SearchProvider,
     SearchQueryError,
     SearchRequest,
@@ -124,24 +125,44 @@ class AnswerService:
         )
         self._max_output_tokens = max_output_tokens
 
-    async def answer(self, question: str, *, document_id: str | None = None) -> AnswerResult:
+    async def answer(
+        self,
+        question: str,
+        *,
+        document_id: str | None = None,
+        retrieval_mode: SearchMode = "lexical",
+    ) -> AnswerResult:
         validated = validate_question(question, document_id=document_id)
         if validated.document_id is not None:
             await run_in_threadpool(self._documents.get_document, validated.document_id)
 
-        query = _question_to_search_query(validated.text)
+        if retrieval_mode not in {"lexical", "semantic"}:
+            raise QuestionValidationError(
+                "invalid_retrieval_mode",
+                "retrieval_mode is unsupported.",
+            )
+        query = (
+            _question_to_search_query(validated.text)
+            if retrieval_mode == "lexical"
+            else validated.text
+        )
         if not query:
             return _insufficient_result()
         try:
-            search_page = await run_in_threadpool(
-                self._search.retrieve,
-                SearchRequest(
-                    query=query,
-                    filters=SearchFilters(document_id=validated.document_id),
-                    pagination=PaginationRequest(page_size=self._max_retrieval_pages),
-                    page_text_max_chars=self._max_page_chars + 1,
-                ),
+            request = SearchRequest(
+                query=query,
+                filters=SearchFilters(document_id=validated.document_id),
+                pagination=PaginationRequest(page_size=self._max_retrieval_pages),
+                page_text_max_chars=self._max_page_chars + 1,
+                mode=retrieval_mode,
             )
+            if retrieval_mode == "semantic":
+                semantic_retrieve = getattr(self._search, "retrieve_semantic", None)
+                if semantic_retrieve is None:
+                    raise SearchServiceError("semantic search is not configured")
+                search_page = await semantic_retrieve(request)
+            else:
+                search_page = await run_in_threadpool(self._search.retrieve, request)
         except SearchServiceError:
             raise
         except SearchQueryError as exc:

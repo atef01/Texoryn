@@ -256,7 +256,7 @@ def test_atomic_page_replacement_and_rollback_preserve_fts_rows(
     documents.transition_status(document_id, DocumentStatus.PROCESSING)
     with engine.begin() as connection:
         connection.exec_driver_sql(
-            "CREATE TRIGGER reject_search_page BEFORE INSERT ON document_pages "
+            "CREATE TRIGGER reject_search_page BEFORE UPDATE ON document_pages "
             "BEGIN SELECT RAISE(ABORT, 'simulated failure'); END"
         )
 

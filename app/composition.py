@@ -8,6 +8,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
+from app.embeddings.providers import SemanticProviders
+from app.embeddings.worker import EmbeddingIndexWorker
 from app.infrastructure.database import create_database_provider
 from app.ingestion.queue import ProcessingQueue
 from app.ingestion.worker import DocumentWorker
@@ -19,6 +21,7 @@ from app.retrieval.service import AnswerService
 from app.search.contracts import SearchProvider
 from app.search.orchestrator import SearchOrchestrator
 from app.search.postgresql import PostgreSQLSearchService
+from app.search.semantic import SemanticSearchService
 from app.search.service import SearchService
 from app.services.documents import DocumentWorkflow
 from app.services.health import SystemStatusService
@@ -55,6 +58,7 @@ class WorkerRuntime:
     database: DatabaseProvider
     engine: Engine
     worker: DocumentWorker
+    provider_client: httpx.AsyncClient | None
 
     def close(self) -> None:
         self.database.close()
@@ -88,22 +92,45 @@ async def create_api_runtime(
             if settings.search_provider == "sqlite_fts"
             else PostgreSQLSearchService(sessions)
         )
-        search_service = SearchOrchestrator(search_adapter)
+        resolved_provider = llm_provider
+        needs_embedding_http = settings.semantic_enabled and settings.embedding_provider in {
+            "openai",
+            "ollama",
+        }
+        needs_llm_http = (
+            resolved_provider is None
+            and settings.llm_provider == "openai"
+            and settings.llm_api_key is not None
+        )
+        if needs_embedding_http or needs_llm_http:
+            provider_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(
+                    max(settings.llm_timeout_seconds, settings.embedding_timeout_seconds)
+                ),
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+                follow_redirects=False,
+            )
+        semantic_search = None
+        semantic_providers = None
+        if settings.semantic_enabled:
+            semantic_providers = SemanticProviders(settings, engine, http_client=provider_client)
+            semantic_search = SemanticSearchService(settings, sessions, semantic_providers)
+        search_service = SearchOrchestrator(search_adapter, semantic_search)
         storage = LocalFileStorage(settings.document_storage_dir)
         parser = RustParserAdapter(settings)
         document_workflow = DocumentWorkflow(document_repository, storage)
 
-        resolved_provider = llm_provider
         if (
             resolved_provider is None
             and settings.llm_provider == "openai"
             and settings.llm_api_key is not None
         ):
-            provider_client = httpx.AsyncClient(
-                timeout=httpx.Timeout(settings.llm_timeout_seconds),
-                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
-                follow_redirects=False,
-            )
+            if provider_client is None:
+                provider_client = httpx.AsyncClient(
+                    timeout=httpx.Timeout(settings.llm_timeout_seconds),
+                    limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+                    follow_redirects=False,
+                )
             resolved_provider = OpenAIChatProvider(
                 provider_client,
                 api_key=settings.llm_api_key.get_secret_value(),
@@ -126,6 +153,8 @@ async def create_api_runtime(
             parser=parser,
             search=search_service,
             jobs=processing_queue,
+            sessions=sessions,
+            semantic_providers=semantic_providers,
         )
         return ApiRuntime(
             database=database,
@@ -161,13 +190,30 @@ def create_worker_runtime(settings: Settings) -> WorkerRuntime:
     try:
         database.verify_processing_schema()
         sessions = database.sessions
+        provider_client = None
+        semantic_index_worker = None
+        if settings.semantic_enabled:
+            if settings.embedding_provider in {"openai", "ollama"}:
+                provider_client = httpx.AsyncClient(
+                    timeout=httpx.Timeout(settings.embedding_timeout_seconds),
+                    limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+                    follow_redirects=False,
+                )
+            providers = SemanticProviders(settings, engine, http_client=provider_client)
+            semantic_index_worker = EmbeddingIndexWorker(settings, sessions, providers)
         worker = DocumentWorker(
             settings,
             queue=ProcessingQueue(sessions),
             files=LocalFileStorage(settings.document_storage_dir),
             parser=RustParserAdapter(settings),
+            semantic_index_worker=semantic_index_worker,
         )
-        return WorkerRuntime(database=database, engine=engine, worker=worker)
+        return WorkerRuntime(
+            database=database,
+            engine=engine,
+            worker=worker,
+            provider_client=provider_client,
+        )
     except SQLAlchemyError:
         database.close()
         raise WorkerDatabaseUnavailable from None

@@ -2,7 +2,7 @@
 
 ## Current implementation status
 
-Phase 0 repository setup is complete. Tasks A2 and A3 established the FastAPI foundation and Rust parser adapter. Task A4 added SQLite document/page persistence and Alembic migrations. Task A5 added PDF upload and private storage. Task A6 added a durable SQLite processing queue, a separate worker process, Rust parser execution, and atomic page persistence. Task A7 added SQLite FTS5 page-level search. Task A8 added stateless lexical RAG answers with validated page citations and an explicitly configured OpenAI provider. OCR, embeddings, semantic retrieval, authentication, conversation history, and the user interface remain unimplemented.
+Phase 0 repository setup is complete. Tasks A2 and A3 established the FastAPI foundation and Rust parser adapter. Task A4 added SQLite document/page persistence and Alembic migrations. Task A5 added PDF upload and private storage. Task A6 added a durable SQLite processing queue, a separate worker process, Rust parser execution, and atomic page persistence. Task A7 added SQLite FTS5 page-level search. Task A8 added stateless lexical RAG answers with validated page citations and an explicitly configured OpenAI provider. A12 adds opt-in embeddings and semantic retrieval. OCR, hybrid search, reranking, authentication, conversation history, and the user interface remain unimplemented.
 
 Task A9.1 completed a documentation-only provider architecture audit and
 design in `docs/provider-architecture-audit.md` and
@@ -17,10 +17,10 @@ Task A9.4 has added readiness, sanitized dependency health, and versioned
 capability discovery without changing the existing liveness or business API
 contracts.
 
-A11 introduces provider-independent retrieval requests and orchestration for
-the existing SQLite and PostgreSQL lexical adapters. It preserves current API,
-ranking, pagination, evidence, and citation behavior; semantic and hybrid
-retrieval remain future work.
+A11 introduced provider-independent retrieval requests and orchestration for
+the existing SQLite and PostgreSQL lexical adapters. It preserves lexical API,
+ranking, pagination, evidence, and citation behavior. A12 adds opt-in semantic
+retrieval without replacing that lexical default.
 
 ## Task A9.1: provider architecture audit and design
 
@@ -291,7 +291,11 @@ Limitations:
 - SQLite FTS5 deep-offset performance and concurrent workload limits are not benchmarked. Search is intended for the existing local-first SQLite deployment.
 - Failed or in-progress reprocessing documents remain excluded based on current status, even when an earlier page set is retained after a failed atomic replacement.
 
-## Phase 3: chunking and embeddings
+## Phase 3: chunking and embeddings (superseded by A12)
+
+The original plan below is retained as historical design intent. A12
+implemented page-level (not chunk-level) vectors, three embedding providers,
+and two vector stores with generation-isolated re-indexing.
 
 Objectives:
 
@@ -309,7 +313,8 @@ Acceptance criteria:
 
 ## Phase 4: retrieval and grounded RAG
 
-Status: Task A8 implemented as stateless, lexical FTS5 retrieval with cited answers. It does not depend on Phase 3 embeddings.
+Status: Task A8 implemented as stateless lexical retrieval with cited answers.
+Lexical remains the default; A12 adds an explicit semantic retrieval option.
 
 Completed:
 
@@ -338,7 +343,8 @@ Objectives:
 - Add document library, upload, reprocessing, deletion, chat, and citation navigation.
 - Add deployment packaging for the approved database and backend; add Redis/ARQ only if durable background processing requires it.
 - Keep SQLite as the initial local-first runtime unless a measured requirement approves a backend change.
-- Add optional Ollama integration only when enabled.
+- Add optional Ollama LLM integration only when enabled. Ollama embeddings are
+  already an A12 provider; this does not add Ollama text generation.
 
 Acceptance criteria:
 
@@ -375,16 +381,38 @@ Status: architecture refactor implemented; no semantic or hybrid retrieval.
   coverage, including the real PostgreSQL integration setup.
 - Updated provider architecture and roadmap documentation. Search
   configuration and public API contracts are unchanged.
-- Embeddings, semantic/vector retrieval, hybrid search, reranking, and query
-  transformation remain unimplemented and are not reported as capabilities.
+- At A11, embeddings and semantic/vector retrieval were not implemented.
+  A12 adds optional semantic retrieval; hybrid search, reranking, and query
+  transformation remain unimplemented.
 
-## Next implementation approval point
+## Task A12: optional embeddings and semantic retrieval
 
-A10's real PostgreSQL integration suite passed against PostgreSQL 16.16.
-This does not validate other server versions or establish FTS5-equivalent
-ranking, snippets, or language processing. No data migration, Docker Compose
-deployment, or other milestone is included. Keep the Rust parser as Texoryn's
-default PDF extraction provider. OCR recovery remains separate: it must
-verify PNG rendering on the approved runtime and resolve French data
-availability; `auto` requires Arabic, French, and English models. It must not
-be enabled by the existing text-layer worker.
+**Implementation and validation status:** A12 source, migrations,
+command-line controls, and focused tests are present. Final validation
+passed: 231 tests, zero skips, including real PostgreSQL/pgvector, Qdrant,
+SQLite, migration, API/worker, and CLI/configuration coverage. Ruff lint,
+formatting, and `git diff --check` passed. The actual-model multilingual
+evaluation passed with sentence-transformers `BAAI/bge-m3`, revision
+`5617a9f61b028005a4858fdac845db406aefb181` (1024 dimensions): English,
+French, and Arabic queries each ranked their matching-language Paris page
+first. This three-case same-language evaluation does not establish
+cross-language retrieval quality or broad multilingual performance.
+
+Implemented scope:
+
+- Optional sentence-transformers (`BAAI/bge-m3`, default 1024 dimensions),
+  OpenAI, and Ollama embedding adapters with validated vectors.
+- pgvector with PostgreSQL and Qdrant with SQLite by default; Qdrant can also
+  be selected with PostgreSQL. Lexical-only installs do not require these
+  optional extras or services.
+- Durable page-index jobs, bounded batches, retries, stable page references,
+  isolated staging/active/rollback generations, verified activation, and
+  explicit pruning.
+- Opt-in semantic search for `/api/v1/search` and cited answers. Lexical
+  retrieval remains the default; no hybrid search or reranking was added.
+- Semantic dependency/index health and capability reporting. OCR and the Rust
+  parser remain unchanged.
+
+Validation is complete. A12 is ready for the approved local commit; do not
+push. The Rust `pdf-text-parser/` repository remains outside this application
+change.

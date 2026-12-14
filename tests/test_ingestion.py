@@ -197,7 +197,7 @@ def test_failed_replacement_rolls_back_old_pages_and_marks_job_failed(
     assert second is not None
     with engine.begin() as connection:
         connection.exec_driver_sql(
-            "CREATE TRIGGER reject_ingestion_page BEFORE INSERT ON document_pages "
+            "CREATE TRIGGER reject_ingestion_page BEFORE UPDATE ON document_pages "
             "BEGIN SELECT RAISE(ABORT, 'simulated persistence failure'); END"
         )
 

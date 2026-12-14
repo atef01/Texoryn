@@ -35,6 +35,7 @@ async def answer_question(
         result = await service.answer(
             body.question,
             document_id=body.document_id.hex if body.document_id is not None else None,
+            retrieval_mode=body.retrieval_mode,
         )
     except DocumentNotFoundError:
         raise APIError(404, "not_found", "Document was not found.") from None

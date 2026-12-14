@@ -2,11 +2,11 @@
 
 ## Status and goals
 
-This document records the A9 provider architecture and its A10 PostgreSQL
-extension. SQLite remains the default and fully supported local option;
-PostgreSQL is an alternative relational provider paired with PostgreSQL
-native full-text search. Its five real-service integration tests passed
-against PostgreSQL 16.16; other versions remain unverified. See
+This document records the A9 provider architecture, A10 PostgreSQL extension,
+A11 retrieval orchestration, and A12 optional semantic retrieval. SQLite
+remains the default and fully supported local option; PostgreSQL is an
+alternative relational provider paired with PostgreSQL native full-text
+search. See
 [`postgresql.md`](postgresql.md) for validation details.
 
 Design principles:
@@ -52,6 +52,11 @@ Design principles:
                                      |
         DocumentWorker -> RustParserAdapter
                           (external Rust executable)
+                |
+       optional semantic index jobs
+          /                 \
+ EmbeddingProvider       VectorStore
+ (local/OpenAI/Ollama) (pgvector/Qdrant)
 ```
 
 The worker is a separate process and independently constructs the configured
@@ -91,9 +96,9 @@ LLM protocol was already present.
                               [future delivery]      Web/Chainlit [future]
 ```
 
-Vector storage and embeddings are future optional components, separate from
-page-level FTS retrieval. They must not be implied by selecting an LLM or
-orchestration library.
+Semantic indexing and vector retrieval are optional components, separate from
+page-level lexical FTS. They must not be implied by selecting an LLM or
+orchestration library. Semantic search remains disabled by default.
 
 ## Interface responsibilities
 
@@ -101,9 +106,9 @@ These are application-owned contracts. A9.2 implemented the initial
 `DocumentRepository`, `DatabaseProvider`, `DocumentStorage`, `ParserProvider`,
 `SearchProvider`, and `ProcessingJobProvider` protocols alongside the existing
 `LLMProvider`. A11 refines the search boundary into `SearchProvider` and
-`SearchAdapter`. Future embedding/vector contracts remain design targets. Public
-methods use typed application values and stable errors rather than vendor SDK
-objects, subprocess output, or HTTP response types.
+`SearchAdapter`; A12 adds embedding and vector-store contracts. Public methods
+use typed application values and stable errors rather than vendor SDK objects,
+subprocess output, or HTTP response types.
 
 | Contract | Minimum responsibility | Current implementation / notes |
 |---|---|---|
@@ -111,8 +116,8 @@ objects, subprocess output, or HTTP response types.
 | `DocumentStorage` | Store an upload under an opaque key; resolve a worker-readable file; prepare/finalize/restore deletion or provide equivalent explicit compensation. | `LocalFileStorage` implements private local files and tombstone operations. Object storage must stage data to a private path for the existing parser and must not expose bucket/key internals through the API. |
 | `ParserProvider` | Accept a PDF path; return normalized page records and parser metadata; use safe parser error categories. | `RustParserAdapter` implements the protocol as the default adapter, unchanged in CLI/protocol behavior. Alternate parsers must normalize into the same `ParserResult` and pass equivalent tests. |
 | `SearchProvider` / `SearchAdapter` | The provider-independent retrieval service accepts typed `SearchRequest` values and returns typed page results, pagination, ranking, and capability metadata. The adapter protocol owns query execution and availability. | `SearchOrchestrator` translates requests; `SearchService` uses SQLite FTS5 and `PostgreSQLSearchService` uses `tsvector`, `websearch_to_tsquery`, GIN, `ts_rank_cd`, and `ts_headline`. Query behavior and ranking are not identical. |
-| `EmbeddingProvider` | Embed bounded text batches and expose stable provider/model identity, dimensions, and normalization behavior. | None exists. Persist model identity and dimension with vectors; do not silently mix model spaces. |
-| `VectorStore` | Upsert/delete/query vectors keyed to chunks, with source document/page metadata and bounded retrieval. | None exists. Qdrant, pgvector, and Chroma are future candidates, not current adapters. |
+| `EmbeddingProvider` | Embed bounded document/query batches and expose stable provider/model identity, dimensions, and normalized finite vectors. | `sentence-transformers`, OpenAI, and Ollama adapters are selected explicitly; sentence-transformers loads lazily. Provider failures do not fail lexical retrieval or parsed-page persistence. |
+| `VectorStore` | Initialize a generation, upsert/delete/query vectors with source document/page metadata, dimension checks, bounded retrieval, and health. | pgvector and Qdrant adapters isolate their storage APIs. Each generation records embedding identity and page fingerprints; incompatible vectors are never mixed. |
 | `LLMProvider` | Generate a bounded structured completion from explicit system/user inputs and output limits; return provider/model identifiers and safe typed errors. | Current `app/llm/provider.py:LLMProvider` and `OpenAIChatProvider` form the existing seam. Preserve explicit opt-in and current API behavior. |
 | `ProcessingJobProvider` | Enqueue, query, claim with a lease, complete, fail, interrupt, retry, and recover stale jobs while preserving DB-authoritative state. | `ProcessingQueue` implements the protocol using the existing database transactions. The worker's polling loop remains orchestration; this is not a broker. |
 | Frontend client | Consume the versioned HTTP API; own its UI/session state separately. | API only today. A web frontend or Chainlit integration is a client/deployment choice, not a backend data provider. |
@@ -120,9 +125,10 @@ objects, subprocess output, or HTTP response types.
 
 ### Contract sketches
 
-The original A9.1 signatures below describe the intent; see the A9.2 status
-section for the exact implemented method locations and current method names.
-Future vector/embedding contracts remain illustrative.
+The original A9.1 signatures below describe the intent; later status sections
+describe implemented methods and current method names. A12 embedding and
+vector-store contracts are implemented in `app/embeddings/` and
+`app/vectorstores/`.
 
 ```python
 class ParserProvider(Protocol):
@@ -201,15 +207,15 @@ English data.
 | PDF parser | External Rust parser — **implemented and default** | Compatible external parsers such as PyMuPDF, Docling, Marker |
 | Document storage | Private local filesystem — **implemented** | S3-compatible/object storage |
 | Search | SQLite FTS5 — **implemented**; PostgreSQL native full-text — **A10 adapter; validation status in PostgreSQL guide** | External search services |
-| Vector database | None — **not implemented** | Qdrant, pgvector, Chroma |
-| Embeddings | None — **not implemented** | BGE-M3 and compatible models |
+| Vector database | pgvector with PostgreSQL; Qdrant by default with SQLite — **A12 implemented, optional and disabled by default** | No additional backends |
+| Embeddings | sentence-transformers / BAAI-bge-m3 by default; OpenAI and Ollama alternatives — **A12 implemented, optional and disabled by default** | No additional providers |
 | LLM | OpenAI Chat Completions — **implemented, opt-in** | Ollama, compatible remote providers |
 | Message broker | Database-backed polling queue — **implemented** | RabbitMQ, Kafka |
 | Frontend | API only — **implemented** | Texoryn Web, Chainlit |
 | AI orchestration | Direct Python — **implemented** | LangChain, LangGraph |
 
-The first adapter refactors should wrap existing implementations with minimal
-behavior changes. Do not fork or reimplement the Rust parser. Keep it as the
+The first adapter refactors wrapped existing implementations with minimal
+behavior changes. Do not fork or reimplement the Rust parser. It remains the
 default parser when optional parser adapters are later introduced.
 
 ## A9.3 versioned configuration and `texoryn init`
@@ -571,10 +577,10 @@ configuration. SQLite's `unicode61` and PostgreSQL's `simple` configuration
 remain distinct; PostgreSQL exact-token Arabic and French behavior is tested,
 not stemming or morphology.
 
-Semantic/vector retrieval, hybrid search, reranking, and query transformation
-remain unimplemented. This milestone adds no speculative adapters or unused
-frameworks; the typed request/provider boundary is the concrete seam for
-separately tested future retrieval strategies.
+At A11, semantic/vector retrieval, hybrid search, reranking, and query
+transformation remained unimplemented. A12 adds optional semantic retrieval
+without changing lexical defaults; hybrid search, reranking, and query
+transformation remain unimplemented.
 
 ### Testing and validation strategy
 
@@ -617,6 +623,44 @@ prefix syntax explicitly. See [`postgresql.md`](postgresql.md) for the
 PostgreSQL 16.16 validation status and remaining limits.
 
 SQLite remains the default. Local storage, Rust parsing, database-backed jobs,
-direct Python orchestration, API-only frontend, and optional OpenAI remain
-unchanged. OCR recovery, brokers, object storage, vectors, alternate parsers,
+direct Python orchestration, API-only frontend, and optional OpenAI generation
+remain unchanged. OCR recovery, brokers, object storage, alternate parsers,
 and frontend frameworks remain out of scope.
+
+## A12 optional embedding and semantic retrieval
+
+Semantic search is opt-in (`semantic.enabled: true`) and is not required for
+API startup, lexical search, document processing, or lexical RAG. The
+default embedding is sentence-transformers `BAAI/bge-m3` with 1024 dimensions;
+OpenAI and Ollama are separate alternatives. Provider outputs are validated
+for dimension and finite values. Local and Qdrant dependencies are optional
+extras; a lexical-only install does not load an ML runtime or require a vector
+service. External embedding providers receive page text, so provider privacy
+and retention policies apply.
+
+PostgreSQL defaults to pgvector and SQLite to Qdrant. Qdrant can also be
+explicitly selected with PostgreSQL. pgvector uses the configured relational
+database, requires its extension, and supports indexed dimensions up to 4000;
+Qdrant is the supported choice above that dimension. The vector adapters own
+upsert, nearest-neighbor queries, filtering, cleanup, and health checks.
+
+The worker embeds persisted pages in bounded batches through durable,
+retryable jobs. Parser/page transactions and lexical indexes do not depend on
+embedding success. Staging a model/provider/dimension change creates a
+separate generation; activation requires verifying current-page coverage.
+The prior generation remains available for rollback until explicit pruning.
+Semantic search is an explicit request option on `/api/v1/search` and
+`/api/v1/answers`; lexical remains the default. Semantic search returns
+bounded top-k results with cosine similarity and does not provide an exact
+global total, relevance guarantee, hybrid merge, or reranking.
+
+`/health/dependencies` reports semantic provider availability, active-index
+readiness, and pending/failed indexing and cleanup work. It does not download
+models or make provider inference calls. Capability discovery reports
+semantic search as supported, configured only when enabled, and available
+only when an active generation and its dependencies are ready. Hybrid search
+remains unsupported. The BAAI/bge-m3 evaluation passed using revision
+`5617a9f61b028005a4858fdac845db406aefb181` at 1024 dimensions. Each of the
+three same-language Paris queries ranked its matching page first. This small
+retrieval check does not establish cross-language or broad multilingual
+quality.

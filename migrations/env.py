@@ -32,7 +32,11 @@ def include_object(
     if (
         object_type == "table"
         and name is not None
-        and (name == "document_pages_fts" or name.startswith("document_pages_fts_"))
+        and (
+            name == "document_pages_fts"
+            or name.startswith("document_pages_fts_")
+            or name.startswith("texoryn_vectors_")
+        )
     ):
         return False
     return True

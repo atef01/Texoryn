@@ -15,6 +15,7 @@ from app.api.schemas import (
     HealthResponse,
     ReadinessData,
     ReadinessResponse,
+    SemanticIndexHealthData,
     VersionResponse,
 )
 from app.core.config import Settings
@@ -77,7 +78,9 @@ async def dependency_health(
             **{
                 name: DependencyStatusData(**asdict(component))
                 for name, component in dependencies.items()
-            }
+                if name != "semantic_index"
+            },
+            semantic_index=SemanticIndexHealthData(**dependencies["semantic_index"]),
         )
     )
 

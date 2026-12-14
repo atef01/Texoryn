@@ -383,3 +383,40 @@ Content-Type: application/json
 When enabled, the configured OpenAI service receives the question and selected page text. Texoryn does not persist questions, prompts, answers, or provider responses. Provider retention and privacy controls depend on the configured provider/account. The application has no authentication or ownership boundary, so this endpoint does not isolate documents between users and must not be presented as a multi-user private service.
 
 Prompt-injection defenses are mitigation only, not a guarantee of model behavior. Lexical retrieval can miss relevant passages with no overlapping terms; there is no semantic retrieval, embeddings, RAG conversation history, or claim-level entailment verifier. Standard tests use fake providers and do not require credentials, network access, PDFium, or OCR.
+
+## A12 implementation update: optional semantic retrieval
+
+This audit began as a Phase 0 snapshot; the following update records the
+current A12 architecture. Semantic search is disabled by default and remains
+independent of parser completion, page persistence, lexical indexing, and
+lexical RAG.
+
+The embedding contract supports bounded document/query batches and stable
+provider/model/dimension identity. Implementations are sentence-transformers
+(`BAAI/bge-m3`, default 1024 dimensions), OpenAI, and Ollama. Vector storage is
+provider-independent: pgvector is selected by default with PostgreSQL and
+Qdrant with SQLite; explicit Qdrant with PostgreSQL is supported. Provider
+selection is validated rather than silently substituted. Local model and
+Qdrant client dependencies are optional, and disabled semantic search does
+not load an encoder or connect to vector services.
+
+The existing worker indexes persisted pages in bounded, leased, retryable
+jobs. Embedding failures do not roll back extracted pages or their lexical
+index. Stable document/page references and page-content fingerprints allow
+stale matches to be rejected. Model/provider/dimension changes create a
+separate generation; activation verifies coverage before switching and keeps
+the prior generation for rollback until explicit pruning.
+
+Semantic mode is an explicit request option for search and cited answers;
+lexical mode stays the default. Semantic retrieval does not combine lexical
+results, rerank, or guarantee factual relevance. The health endpoint reports
+semantic dependency availability and index job/readiness state independently
+from lexical health. Hybrid search and reranking remain unimplemented.
+
+The real pgvector and Qdrant integration suites passed against isolated
+services. The actual-model multilingual evaluation passed using
+BAAI/bge-m3 revision `5617a9f61b028005a4858fdac845db406aefb181` at 1024
+dimensions: the English, French, and Arabic queries each ranked their
+matching-language Paris page first. This small same-language evaluation does
+not establish cross-language retrieval quality or broad multilingual
+performance. A12 does not change the default Rust PDF parser or enable OCR.

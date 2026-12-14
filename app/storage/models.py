@@ -7,6 +7,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -247,3 +248,192 @@ class ProcessingJob(Base):
     error_code: Mapped[str | None] = mapped_column(String(100))
     lease_expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     worker_id: Mapped[str | None] = mapped_column(String(32))
+
+
+class EmbeddingGenerationRow(Base):
+    """Relational control-plane metadata for one isolated vector generation."""
+
+    __tablename__ = "embedding_generations"
+    __table_args__ = (
+        CheckConstraint(
+            "state IN ('provisioning', 'indexing', 'verifying', 'active', "
+            "'retained', 'failed', 'deleting', 'pruned')",
+            name="ck_embedding_generations_state",
+        ),
+        CheckConstraint(
+            "embedding_provider IN ('sentence-transformers', 'openai', 'ollama')",
+            name="ck_embedding_generations_provider",
+        ),
+        CheckConstraint(
+            "vector_store_provider IN ('pgvector', 'qdrant')",
+            name="ck_embedding_generations_vector_store",
+        ),
+        CheckConstraint("embedding_dimension > 0", name="ck_embedding_generations_dimension"),
+        CheckConstraint(
+            "index_strategy IN ('hnsw_vector', 'hnsw_halfvec', 'qdrant_hnsw')",
+            name="ck_embedding_generations_index_strategy",
+        ),
+        CheckConstraint(
+            "expected_page_count >= 0 AND indexed_page_count >= 0",
+            name="ck_embedding_generations_page_counts",
+        ),
+        CheckConstraint("length(id) = 32", name="ck_embedding_generations_id_length"),
+        Index("ix_embedding_generations_state_updated", "state", "updated_at"),
+        Index("ix_embedding_generations_profile", "profile_fingerprint"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    profile_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    embedding_provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    embedding_model: Mapped[str] = mapped_column(String(256), nullable=False)
+    embedding_dimension: Mapped[int] = mapped_column(Integer, nullable=False)
+    embedding_endpoint: Mapped[str | None] = mapped_column(String(2048))
+    embedding_device: Mapped[str | None] = mapped_column(String(16))
+    normalization: Mapped[str] = mapped_column(String(16), nullable=False)
+    preprocessing_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    vector_store_provider: Mapped[str] = mapped_column(String(16), nullable=False)
+    vector_store_endpoint: Mapped[str | None] = mapped_column(String(2048))
+    index_strategy: Mapped[str] = mapped_column(String(32), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    expected_page_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    indexed_page_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    failure_code: Mapped[str | None] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+
+
+class SemanticIndexState(Base):
+    """Singleton lock, generation pointers, and page mutation epoch."""
+
+    __tablename__ = "semantic_index_state"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="ck_semantic_index_state_singleton"),
+        CheckConstraint("page_epoch >= 0", name="ck_semantic_index_state_epoch"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    active_generation_id: Mapped[str | None] = mapped_column(
+        String(32),
+        ForeignKey("embedding_generations.id", ondelete="SET NULL"),
+    )
+    staging_generation_id: Mapped[str | None] = mapped_column(
+        String(32),
+        ForeignKey("embedding_generations.id", ondelete="SET NULL"),
+    )
+    rollback_generation_id: Mapped[str | None] = mapped_column(
+        String(32),
+        ForeignKey("embedding_generations.id", ondelete="SET NULL"),
+    )
+    page_epoch: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    lock_epoch: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+
+
+class EmbeddingIndexJob(Base):
+    """Durable, leased per-document indexing work independent of parser jobs."""
+
+    __tablename__ = "embedding_index_jobs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued', 'processing', 'completed', 'failed')",
+            name="ck_embedding_index_jobs_status",
+        ),
+        CheckConstraint("attempt_count >= 0", name="ck_embedding_index_jobs_attempt_count"),
+        CheckConstraint(
+            "indexed_page_count >= 0",
+            name="ck_embedding_index_jobs_page_count",
+        ),
+        CheckConstraint(
+            "(status = 'processing' AND lease_expires_at IS NOT NULL AND worker_id IS NOT NULL) "
+            "OR (status != 'processing' AND lease_expires_at IS NULL AND worker_id IS NULL)",
+            name="ck_embedding_index_jobs_lease",
+        ),
+        CheckConstraint(
+            "(status = 'failed' AND error_code IS NOT NULL) "
+            "OR (status != 'failed' AND error_code IS NULL)",
+            name="ck_embedding_index_jobs_error",
+        ),
+        CheckConstraint(
+            "status != 'completed' OR completed_at IS NOT NULL",
+            name="ck_embedding_index_jobs_completed",
+        ),
+        UniqueConstraint(
+            "generation_id",
+            "document_id",
+            name="uq_embedding_index_jobs_generation_document",
+        ),
+        ForeignKeyConstraint(
+            ["generation_id"],
+            ["embedding_generations.id"],
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(["document_id"], ["documents.id"], ondelete="CASCADE"),
+        Index("ix_embedding_index_jobs_status_created", "status", "created_at"),
+        Index("ix_embedding_index_jobs_status_lease", "status", "lease_expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    generation_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    document_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_page_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    target_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    available_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    indexed_page_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    error_code: Mapped[str | None] = mapped_column(String(100))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    worker_id: Mapped[str | None] = mapped_column(String(32))
+    claim_token: Mapped[str | None] = mapped_column(String(32))
+
+
+class EmbeddingCleanupOutbox(Base):
+    """Durable delete events for vector providers outside relational transactions."""
+
+    __tablename__ = "embedding_cleanup_outbox"
+    __table_args__ = (
+        CheckConstraint(
+            "operation IN ('delete_pages', 'delete_document')",
+            name="ck_embedding_cleanup_outbox_operation",
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'processing', 'completed', 'failed')",
+            name="ck_embedding_cleanup_outbox_status",
+        ),
+        CheckConstraint("attempt_count >= 0", name="ck_embedding_cleanup_outbox_attempt_count"),
+        CheckConstraint(
+            "(status = 'processing' AND lease_expires_at IS NOT NULL AND worker_id IS NOT NULL) "
+            "OR (status != 'processing' AND lease_expires_at IS NULL AND worker_id IS NULL)",
+            name="ck_embedding_cleanup_outbox_lease",
+        ),
+        CheckConstraint(
+            "(status = 'failed' AND error_code IS NOT NULL) "
+            "OR (status != 'failed' AND error_code IS NULL)",
+            name="ck_embedding_cleanup_outbox_error",
+        ),
+        ForeignKeyConstraint(
+            ["generation_id"],
+            ["embedding_generations.id"],
+            ondelete="RESTRICT",
+        ),
+        Index("ix_embedding_cleanup_outbox_status_created", "status", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    generation_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    document_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    operation: Mapped[str] = mapped_column(String(20), nullable=False)
+    page_ids_json: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    available_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    worker_id: Mapped[str | None] = mapped_column(String(32))
+    claim_token: Mapped[str | None] = mapped_column(String(32))
+    error_code: Mapped[str | None] = mapped_column(String(100))

@@ -40,6 +40,24 @@ class DependencyStatusData(BaseModel):
     message: str
 
 
+class SemanticIndexHealthData(BaseModel):
+    enabled: bool
+    embedding_provider: str | None
+    embedding_model: str | None
+    embedding_dimension: int | None
+    embedding_available: bool | None
+    vector_store_provider: str | None
+    vector_store_available: bool | None
+    index_ready: bool
+    expected_page_count: int
+    indexed_page_count: int
+    pending_index_jobs: int
+    failed_index_jobs: int
+    pending_cleanup_jobs: int
+    failed_cleanup_jobs: int
+    message: str
+
+
 class DependencyHealthData(BaseModel):
     database: DependencyStatusData
     storage: DependencyStatusData
@@ -49,6 +67,8 @@ class DependencyHealthData(BaseModel):
     llm: DependencyStatusData
     text_layer: DependencyStatusData
     ocr: DependencyStatusData
+    semantic_search: DependencyStatusData
+    semantic_index: SemanticIndexHealthData
 
 
 class DependencyHealthResponse(BaseModel):
@@ -99,6 +119,8 @@ class ProviderSelections(BaseModel):
     search: ProviderSelectionData
     jobs: ProviderSelectionData
     llm: ProviderSelectionData
+    embedding: ProviderSelectionData
+    vector_store: ProviderSelectionData
 
 
 class CapabilityDiscoveryData(BaseModel):
@@ -199,6 +221,7 @@ class AnswerRequest(BaseModel):
 
     question: str = Field(min_length=1, max_length=2000)
     document_id: UUID | None = None
+    retrieval_mode: Literal["lexical", "semantic"] = "lexical"
 
     @field_validator("question")
     @classmethod
